@@ -125,9 +125,10 @@ def import_working_file(working_path):
             })
     return items
 
-def split_text_into_sentences_list(raw_text):
+def split_text_into_sentences_list(raw_text, sentences_per_chunk=1):
     """
     Splits text by punctuation (. ! ? 。 ！？ and line breaks) into discrete sentences for Tab 2 phrase table.
+    When sentences_per_chunk > 1, consecutive sentences are grouped into larger chunks.
     """
     cleaned = raw_text.replace("\r\n", "\n")
     cleaned = re.sub(r'[„“”"«»「」]', '', cleaned)
@@ -141,7 +142,10 @@ def split_text_into_sentences_list(raw_text):
                 if p_clean[-1] not in ".!?。！？":
                     p_clean = p_clean.rstrip(',:; -–—') + "."
                 sentences.append(p_clean)
-    return sentences
+    chunk_size = max(1, int(sentences_per_chunk or 1))
+    if chunk_size == 1:
+        return sentences
+    return [" ".join(sentences[i : i + chunk_size]) for i in range(0, len(sentences), chunk_size)]
 
 def sync_subtitles_with_disk(old_subs, new_subs, speakers):
     """
@@ -215,6 +219,8 @@ def sync_subtitles_with_disk(old_subs, new_subs, speakers):
         if matched_old:
             new_s["speaker"] = matched_old.get("speaker", "Speaker_01")
             new_s["assigned_voice"] = matched_old.get("assigned_voice", "")
+            if matched_old.get("voice_override"):
+                new_s["voice_override"] = True
             # Zachovaj audio_chunk_key pre cache reuse v process_dub
             if matched_old.get("audio_chunk_key"):
                 new_s["audio_chunk_key"] = matched_old["audio_chunk_key"]
@@ -231,7 +237,8 @@ def sync_subtitles_with_disk(old_subs, new_subs, speakers):
 
     return synced
 
-def is_batch_video_up_to_date(vid_path, sub_path, target_lang):
+def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
+                              default_engine="supertonic", clone_engine="xtts"):
     """
     Checks whether a video has already been successfully dubbed and exported,
     and ensures the .srt subtitle file has not been modified since the export.
@@ -248,6 +255,22 @@ def is_batch_video_up_to_date(vid_path, sub_path, target_lang):
         return False
 
     if not p_data.get("steps_completed", {}).get("final_export", False):
+        return False
+
+    export = p_data.get("dub_export")
+    if export:
+        filename = export.get("filename", "")
+        return (
+            bool(filename) and filename == os.path.basename(filename)
+            and os.path.isfile(os.path.join(SCRIPT_DIR, filename))
+            and export.get("language") == target_lang
+            and export.get("engine") == default_engine
+            and export.get("clone_model") == clone_engine
+            and os.path.isfile(sub_path)
+            and export.get("subtitle_mtime") == os.path.getmtime(sub_path)
+        )
+
+    if (default_engine, clone_engine) != ("supertonic", "xtts") or p_data.get("target_lang") != target_lang:
         return False
 
     out_dir = os.path.join(base_dir, "output")

@@ -685,10 +685,12 @@ def merge_continuous_subtitles(subtitles, max_gap=0.40, speakers=None):
     for nxt in subtitles[1:]:
         gap = nxt["start"] - curr["end"]
         nxt_v = get_effective_voice_for_sub(nxt, speakers)
-        nxt["assigned_voice"] = nxt_v
 
-        same_voice = (curr_v == nxt_v)
+        resolved_voice = curr.get("synthesis_voice")
+        same_voice = (resolved_voice or curr_v) == nxt.get("synthesis_voice", nxt_v)
         same_speaker = (curr.get("speaker") == nxt.get("speaker"))
+        if resolved_voice == ("edge", None, None):
+            same_voice = same_voice and same_speaker
 
         # Merge if they share the same voice (or same speaker with non-conflicting voice) and gap is small
         if (same_voice or (same_speaker and not curr_v)) and gap <= max_gap and gap >= -0.05:
@@ -699,6 +701,7 @@ def merge_continuous_subtitles(subtitles, max_gap=0.40, speakers=None):
             merged.append(curr)
             curr = dict(nxt)
             curr_v = nxt_v
+            curr["assigned_voice"] = curr_v
 
     merged.append(curr)
 

@@ -22,7 +22,7 @@ from modules.config import (
     SCRIPT_DIR, SUPERTONIC_MALE_RANKED, SUPERTONIC_VOICE_CATALOG
 )
 from modules.audio_utils import (
-    get_all_available_voices, sort_treeview, get_vram_status
+    get_narration_voice_catalog, sort_treeview, get_vram_status
 )
 from modules.subtitles import extract_clean_text_from_srt, split_text_into_sentences_list
 from modules.tts import DynamicDubbingEngine, play_any_voice_sample
@@ -43,7 +43,7 @@ def get_default_supertonic_voice(catalog, voice_map):
     return lbl, {"type": "supertonic", "voice_id": "M5", "label": lbl}
 
 
-def extract_file_sentences(filepath):
+def extract_file_sentences(filepath, sentences_per_chunk=1):
     """
     Extracts clean sentences from .srt or .txt file.
     For .srt files, strips timestamps, cue numbers, and tags.
@@ -59,7 +59,7 @@ def extract_file_sentences(filepath):
                 clean_text = extract_clean_text_from_srt(content)
             else:
                 clean_text = content
-        return split_text_into_sentences_list(clean_text)
+        return split_text_into_sentences_list(clean_text, sentences_per_chunk=sentences_per_chunk)
     except Exception:
         return []
 
@@ -97,7 +97,8 @@ def scan_target_files(directory, recursive=False):
     return results
 
 
-def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, status_lbl=None, vram_lbl=None):
+def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, status_lbl=None, vram_lbl=None,
+                           get_clone_model=lambda: "xtts"):
     """
     Procedurally creates and configures the Multi-File Dubbing UI inside parent_frame.
     """
@@ -138,6 +139,39 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
     speed_combo = ttk.Combobox(cfg_row1, values=["0.85", "0.90", "0.95", "1.0", "1.05", "1.10"], width=5)
     speed_combo.set("1.0")
     speed_combo.pack(side="left", padx=2)
+
+    ttk.Label(cfg_row1, text="Sentences/chunk:").pack(side="left", padx=(10, 2))
+    chunk_sentences_var = tk.IntVar(value=1)
+
+    def get_chunk_size():
+        try:
+            return max(1, int(chunk_sentences_var.get()))
+        except (TypeError, ValueError, tk.TclError):
+            return 1
+
+    def reparse_all_files():
+        per_chunk = get_chunk_size()
+        for norm_p, fdata in state["files"].items():
+            s_list = extract_file_sentences(norm_p, sentences_per_chunk=per_chunk)
+            fdata["sentences"] = [
+                {
+                    "id": s_idx + 1,
+                    "text": s_text,
+                    "voice_label": fdata["voice_label"],
+                    "voice_info": fdata["voice_info"],
+                    "is_overridden": False,
+                }
+                for s_idx, s_text in enumerate(s_list)
+            ]
+        render_files_tree()
+        if state["active_file"]:
+            load_active_file_sentences(state["active_file"])
+
+    chunk_sentences_spin = ttk.Spinbox(
+        cfg_row1, from_=1, to=10, width=3, textvariable=chunk_sentences_var,
+        state="readonly", command=reparse_all_files,
+    )
+    chunk_sentences_spin.pack(side="left", padx=2)
 
     recursive_var = tk.BooleanVar(value=False)
     rec_chk = ttk.Checkbutton(cfg_row1, text="Recursive Scan", variable=recursive_var)
@@ -187,17 +221,26 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
     file_voice_combo = ttk.Combobox(files_toolbar, width=34, state="readonly")
     file_voice_combo.pack(side="left", padx=2)
 
-    def preview_file_voice():
-        chosen = file_voice_combo.get()
+    def preview_voice(chosen):
         if not chosen:
             messagebox.showwarning("Voice", "Please select a voice from the dropdown.")
             return
-        ok, msg = play_any_voice_sample(chosen, target_lang=lang_combo.get().split()[0], log_cb=log_cb)
-        if not ok:
-            messagebox.showwarning("Warning", msg)
+        language = lang_combo.get().split()[0]
+        info = state["voice_map"].get(chosen)
+        clone_model = get_clone_model()
+
+        def worker():
+            try:
+                ok, msg = play_any_voice_sample(chosen, language, log_cb, info, clone_model)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            if not ok:
+                root.after(0, messagebox.showwarning, "Voice Preview", msg)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     ttk.Button(files_toolbar, text="✓ Apply to File(s)", style="Accent.TButton", command=lambda: apply_voice_to_selected_files()).pack(side="left", padx=3)
-    ttk.Button(files_toolbar, text="▶ Preview", command=preview_file_voice).pack(side="left", padx=2)
+    ttk.Button(files_toolbar, text="▶ Preview", command=lambda: preview_voice(file_voice_combo.get())).pack(side="left", padx=2)
 
     files_cols = ("check", "relpath", "voice", "sentences", "overridden", "status")
     files_tree = ttk.Treeview(files_pane, columns=files_cols, show="headings", height=5, selectmode="extended")
@@ -231,19 +274,10 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
     row_voice_combo = ttk.Combobox(rows_toolbar, width=34, state="readonly")
     row_voice_combo.pack(side="left", padx=2)
 
-    def preview_row_voice():
-        chosen = row_voice_combo.get()
-        if not chosen:
-            messagebox.showwarning("Voice", "Please select a voice from the dropdown.")
-            return
-        ok, msg = play_any_voice_sample(chosen, target_lang=lang_combo.get().split()[0], log_cb=log_cb)
-        if not ok:
-            messagebox.showwarning("Warning", msg)
-
     ttk.Button(rows_toolbar, text="✓ Apply to Selected Rows", style="Accent.TButton", command=lambda: apply_voice_to_selected_rows()).pack(side="left", padx=3)
     ttk.Button(rows_toolbar, text="↺ Reset Selected to File Default", command=lambda: reset_selected_rows()).pack(side="left", padx=3)
     ttk.Button(rows_toolbar, text="↺ Reset All Rows of File", command=lambda: reset_all_rows_of_active_file()).pack(side="left", padx=3)
-    ttk.Button(rows_toolbar, text="▶ Preview", command=preview_row_voice).pack(side="left", padx=2)
+    ttk.Button(rows_toolbar, text="▶ Preview", command=lambda: preview_voice(row_voice_combo.get())).pack(side="left", padx=2)
     ttk.Button(rows_toolbar, text="Select All (Ctrl+A)", command=lambda: rows_tree.selection_set(rows_tree.get_children())).pack(side="left", padx=2)
 
     rows_cols = ("id", "override", "voice", "text")
@@ -303,7 +337,7 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
     # --------------------------------------------------------------------------
     def update_voices_dropdowns(event=None):
         cur_lang = lang_combo.get().split()[0]
-        cat, vmap = get_all_available_voices(cur_lang)
+        cat, vmap = get_narration_voice_catalog(cur_lang)
         state["catalog"] = cat
         state["voice_map"] = vmap
 
@@ -312,11 +346,11 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
         state["default_voice_info"] = def_info
 
         file_voice_combo["values"] = cat
-        if cat and not file_voice_combo.get():
+        if file_voice_combo.get() not in vmap:
             file_voice_combo.set(def_lbl)
 
         row_voice_combo["values"] = cat
-        if cat and not row_voice_combo.get():
+        if row_voice_combo.get() not in vmap:
             row_voice_combo.set(def_lbl)
 
     lang_combo.bind("<<ComboboxSelected>>", lambda e: update_voices_dropdowns())
@@ -338,7 +372,7 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
                 new_files[norm_p] = state["files"][norm_p]
             else:
                 rel = os.path.relpath(norm_p, folder)
-                s_list = extract_file_sentences(norm_p)
+                s_list = extract_file_sentences(norm_p, sentences_per_chunk=get_chunk_size())
                 sentences_data = []
                 for s_idx, s_text in enumerate(s_list):
                     sentences_data.append({
@@ -594,9 +628,9 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
         state["cancel_requested"] = False
         state["is_generating"] = True
 
-        threading.Thread(target=run_generation_task, args=(enabled_files,), daemon=True).start()
+        threading.Thread(target=run_generation_task, args=(enabled_files, get_clone_model()), daemon=True).start()
 
-    def run_generation_task(files_to_dub):
+    def run_generation_task(files_to_dub, clone_model):
         lang_code = lang_combo.get().split()[0].lower()
         speed = speed_combo.get().strip() or "1.0"
         disable_chunks = disable_chunks_var.get()
@@ -645,7 +679,8 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
                     log_cb=log_cb,
                     progress_cb=on_file_progress,
                     cancel_check=lambda: state["cancel_requested"],
-                    log_prefix="[Multi-Dub]"
+                    log_prefix="[Multi-Dub]",
+                    clone_model=clone_model,
                 )
 
                 if cancelled:

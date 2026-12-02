@@ -17,6 +17,7 @@ import math
 import shutil
 import threading
 import subprocess
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import numpy as np
@@ -32,7 +33,7 @@ from modules.audio_utils import (
     get_all_available_voices, resolve_voice_for_subtitle, sort_treeview,
     extract_audio_from_video, separate_sources,
     get_or_create_reference_transcription, get_audio_duration,
-    get_video_audio_tracks, pick_best_source_audio_track
+    get_video_audio_tracks, pick_best_source_audio_track, validate_dubbing_reference
 )
 from modules.diarization import (
     load_speaker_profiles_meta, save_speaker_profiles_meta, _safe_profile_path,
@@ -51,7 +52,16 @@ from modules.mixer import (
     assemble_dialogue_track_anticollision, create_adaptive_master_mix,
     mix_and_export_video
 )
-from modules.tts import DynamicDubbingEngine, play_any_voice_sample
+from modules.tts import DynamicDubbingEngine, play_any_voice_sample, validate_tts_language
+
+
+DEFAULT_DUBBING_ENGINES = {"Supertonic (Local)": "supertonic", "Edge-TTS (Online)": "edge"}
+CLONE_ENGINES = {
+    "XTTS-v2": "xtts",
+    "Higgs TTS 3": "higgs",
+    "Chatterbox V3": "chatterbox",
+    "Chatterbox Czech (Community)": "chatterbox",
+}
 
 
 def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None, on_voice_added=None):
@@ -73,7 +83,6 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         "folders": {},
         "proj_file": "",
         "data": {},
-        "tts_engine": None,
         "cancel_requested": False
     }
 
@@ -89,13 +98,13 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     top_frame.columnconfigure(2, weight=0)
 
     ttk.Label(top_frame, text="Video/Audio:").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=2)
-    video_entry = ttk.Entry(top_frame)
+    video_entry = ttk.Combobox(top_frame)
     video_entry.grid(row=0, column=1, padx=(2, 4), pady=2, sticky="we")
 
     def auto_load_matching_subtitles(v_path):
         if not v_path or not os.path.exists(v_path):
             return
-        tgt_l = lang_combo.get().strip() if 'lang_combo' in locals() or 'lang_combo' in globals() else "cs"
+        tgt_l = lang_combo.get().strip()
         matched_sub = find_matching_subtitle(v_path, target_lang=tgt_l)
         if matched_sub:
             sub_entry.delete(0, tk.END)
@@ -153,14 +162,15 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
     def on_video_entry_change(event=None):
         v = video_entry.get().strip()
-        if v and os.path.exists(v):
+        if v and v != dub_state["video_path"] and os.path.isfile(v):
             init_project_state(v)
-            if not sub_entry.get().strip():
-                auto_load_matching_subtitles(v)
+            sub_entry.delete(0, tk.END)
+            auto_load_matching_subtitles(v)
             refresh_audio_tracks(v)
 
     video_entry.bind("<FocusOut>", on_video_entry_change)
     video_entry.bind("<Return>", on_video_entry_change)
+    video_entry.bind("<<ComboboxSelected>>", on_video_entry_change)
 
     vid_btn_box = ttk.Frame(top_frame)
     vid_btn_box.grid(row=0, column=2, padx=(4, 0), pady=2, sticky="w")
@@ -195,7 +205,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
     ttk.Label(settings_frame, text="Default Engine:").pack(side="left", padx=(0, 2))
     engine_var = tk.StringVar(value="Supertonic (Local)")
-    engine_combo = ttk.Combobox(settings_frame, textvariable=engine_var, values=["Supertonic (Local)", "Edge-TTS (Online)", "Voice Cloning (XTTS-v2)"], width=18, state="readonly")
+    engine_combo = ttk.Combobox(settings_frame, textvariable=engine_var, width=29, state="readonly")
     engine_combo.pack(side="left", padx=4)
 
     sep_var = tk.BooleanVar(value=True)
@@ -205,6 +215,47 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     lang_combo = ttk.Combobox(settings_frame, values=["cs", "sk", "ja", "en", "de", "pl"], width=5, state="readonly")
     lang_combo.set("cs")
     lang_combo.pack(side="left")
+
+    voice_settings = ttk.Frame(top_frame)
+    voice_settings.grid(row=6, column=1, columnspan=2, sticky="w", pady=3)
+    ttk.Label(voice_settings, text="Clone Model").pack(side="left")
+    clone_var = tk.StringVar(value="XTTS-v2")
+    clone_combo = ttk.Combobox(voice_settings, textvariable=clone_var, width=36, state="readonly")
+    clone_combo.pack(side="left", padx=(4, 12))
+
+    recursive_scan_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(voice_settings, text="Recursive Scan", variable=recursive_scan_var,
+                    command=lambda: refresh_video_list()).pack(side="left")
+
+    def update_engine_options():
+        language = lang_combo.get()
+        clone_labels = {"XTTS-v2": "xtts"}
+        if language in ("cs", "ja"):
+            chatterbox_label = "Chatterbox V3" if language == "ja" else "Chatterbox Czech (Community)"
+            clone_labels.update({"Higgs TTS 3": "higgs", chatterbox_label: "chatterbox"})
+        old_engine = engine_var.get()
+        old_clone = clone_var.get()
+        if language == "cs":
+            old_engine = old_engine.replace("Chatterbox V3", "Chatterbox Czech (Community)")
+            old_clone = old_clone.replace("Chatterbox V3", "Chatterbox Czech (Community)")
+        elif language == "ja":
+            old_engine = old_engine.replace("Chatterbox Czech (Community)", "Chatterbox V3")
+            old_clone = old_clone.replace("Chatterbox Czech (Community)", "Chatterbox V3")
+        clone_combo["values"] = tuple(clone_labels)
+        default_labels = [*DEFAULT_DUBBING_ENGINES, "Clone Character Voices"]
+        default_labels.extend(label for label, key in clone_labels.items() if key != "xtts")
+        engine_combo["values"] = default_labels
+        engine_var.set(old_engine if old_engine in default_labels else "Supertonic (Local)")
+        clone_var.set(old_clone if old_clone in clone_labels else "XTTS-v2")
+
+    def selected_engines():
+        default = engine_var.get()
+        clone = CLONE_ENGINES[clone_var.get()]
+        if default == "Clone Character Voices":
+            return clone, clone
+        return (DEFAULT_DUBBING_ENGINES | CLONE_ENGINES)[default], clone
+
+    update_engine_options()
 
     ttk.Label(settings_frame, text="Gender / F0:").pack(side="left", padx=(8, 2))
     pitch_profile_var = tk.StringVar(value="Asia (China, Japan, Korea)")
@@ -291,7 +342,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         for row in spk_tree.get_children():
             spk_tree.delete(row)
         speakers = dub_state["data"].get("speakers", {})
-        eng = engine_var.get()
+        default_engine, _ = selected_engines()
 
         for spk_id, d in sorted(speakers.items()):
             dur_str = f"{d.get('total_duration', 0):.1f} s"
@@ -313,16 +364,16 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             elif d.get("custom_voice_path"):
                 v_name = f"Custom WAV: {os.path.basename(d['custom_voice_path'])}"
                 mode_str = "Custom Clone"
-            elif "Supertonic" in eng:
+            elif default_engine == "supertonic":
                 v_name = f"⚡ Supertonic [{d.get('supertonic_voice', 'M1')}]"
                 mode_str = "Supertonic"
-            elif "Edge" in eng:
+            elif default_engine == "edge":
                 edge_v = "cs-CZ-VlastaNeural" if d.get("avg_f0", 140.0) >= 175.0 else "cs-CZ-AntoninNeural"
                 v_name = f"🎙️ Edge: {edge_v}"
                 mode_str = "Edge-TTS"
             else:
-                v_name = os.path.basename(d.get("voice_path") or d.get("preview_file") or "clean_voice.wav")
-                mode_str = "Voice Cloning (XTTS)"
+                v_name = os.path.basename(d.get("voice_path") or d.get("preview_file") or "Model Voice")
+                mode_str = clone_var.get() if engine_var.get() == "Clone Character Voices" else engine_var.get()
 
             spk_tree.insert("", tk.END, values=(
                 spk_id,
@@ -386,6 +437,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         for sub in dub_state["data"].get("subtitles", []):
             if sub.get("speaker") == spk_id:
                 sub["assigned_voice"] = f"⚡ Supertonic [{next_v}]"
+                sub["voice_override"] = True
 
         save_project(dub_state["data"], dub_state["proj_file"])
         refresh_speaker_table()
@@ -505,6 +557,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             for sub in dub_state["data"].get("subtitles", []):
                 if sub.get("speaker") == spk_id:
                     sub["assigned_voice"] = assigned_label
+                    sub["voice_override"] = True
 
         save_project(dub_state["data"], dub_state["proj_file"])
         refresh_speaker_table()
@@ -802,6 +855,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             row_id_val = str(sub_tree.set(item_id, "id"))
             if row_id_val in sub_dict:
                 sub_dict[row_id_val]["assigned_voice"] = chosen
+                sub_dict[row_id_val]["voice_override"] = True
             sub_tree.set(item_id, "voice", chosen)
 
         save_project(dub_state["data"], dub_state["proj_file"])
@@ -877,6 +931,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 else:
                     v_label = "⚡ Supertonic [M1]"
                 sub["assigned_voice"] = v_label
+                sub.pop("voice_override", None)
                 sub_tree.set(item_id, "voice", v_label)
 
         save_project(dub_state["data"], dub_state["proj_file"])
@@ -927,6 +982,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         speakers = dub_state["data"].get("speakers", {})
         subtitles = dub_state["data"].get("subtitles", [])
 
+        default_engine, _ = selected_engines()
         for s in subtitles:
             sid = s.get("id", 1)
             spk = s.get("speaker", "Speaker_01")
@@ -941,13 +997,23 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     assigned_v = f"⚡ Supertonic [{spk_data['supertonic_voice']}]"
                 else:
                     assigned_v = "⚡ Supertonic [M1]"
-                s["assigned_voice"] = assigned_v
+            if default_engine != "supertonic" and not s.get("voice_override"):
+                st_voice = speakers.get(spk, {}).get("supertonic_voice") or "M1"
+                if assigned_v == f"⚡ Supertonic [{st_voice}]":
+                    assigned_v = engine_var.get()
 
             time_str = f"{format_timestamp_srt(s['start'])} --> {format_timestamp_srt(s['end'])}"
             sub_tree.insert("", tk.END, iid=str(sid), values=(sid, time_str, spk, assigned_v, s.get("text", "")))
 
-    engine_combo.bind("<<ComboboxSelected>>", lambda e: [refresh_speaker_table(), refresh_subtitle_table()])
-    lang_combo.bind("<<ComboboxSelected>>", lambda e: [update_tab1_voices_dropdown(), update_spk_voices_dropdown(), refresh_speaker_table(), refresh_subtitle_table()])
+    def on_default_engine_change(event=None):
+        if engine_var.get() in CLONE_ENGINES:
+            clone_var.set(engine_var.get())
+        refresh_speaker_table()
+        refresh_subtitle_table()
+
+    engine_combo.bind("<<ComboboxSelected>>", on_default_engine_change)
+    clone_combo.bind("<<ComboboxSelected>>", lambda e: [refresh_speaker_table(), refresh_subtitle_table()])
+    lang_combo.bind("<<ComboboxSelected>>", lambda e: [update_engine_options(), update_tab1_voices_dropdown(), update_spk_voices_dropdown(), refresh_speaker_table(), refresh_subtitle_table()])
 
     # 4. Rámec ovládania spustenia dabingu
     dub_ctrl_frame = ttk.LabelFrame(tab_dubbing, text=" 4. Dubbing Execution ", padding=5)
@@ -1031,25 +1097,30 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             
         return None
 
+    def iter_dubbing_inputs(folder_path, recursive=False, include_audio=False):
+        folder = Path(folder_path).resolve()
+        extensions = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv"}
+        if include_audio:
+            extensions.update((".wav", ".mp3"))
+        candidates = folder.rglob("*") if recursive else folder.glob("*")
+        for path in sorted(candidates):
+            if (path.suffix.lower() in extensions and "_dubbed_" not in path.name.lower()
+                    and path.is_file() and path.resolve().is_relative_to(folder)):
+                yield str(path)
+
+    def refresh_video_list():
+        video_entry["values"] = tuple(iter_dubbing_inputs(SCRIPT_DIR, recursive_scan_var.get(), include_audio=True))
+
     def scan_directory_for_video_pairs(folder_path, target_lang="cs"):
         """
         Finds all video files in a folder that have an existing matching .srt/.ass subtitle file.
-        Ignores already dubbed videos (_dubbed_) and subdirectories.
+        Ignores already dubbed videos.
         """
         pairs = []
-        if not os.path.exists(folder_path):
-            return pairs
-        valid_vid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.wmv', '.flv')
-        for f in sorted(os.listdir(folder_path)):
-            full_vid_path = os.path.join(folder_path, f)
-            if not os.path.isfile(full_vid_path):
-                continue
-            if "_dubbed_" in f.lower():
-                continue
-            if not f.lower().endswith(valid_vid_exts):
-                continue
+        folder = Path(folder_path).resolve()
+        for full_vid_path in iter_dubbing_inputs(folder, recursive_scan_var.get()):
             sub_path = find_matching_subtitle(full_vid_path, target_lang=target_lang)
-            if sub_path:
+            if sub_path and Path(sub_path).resolve().is_relative_to(folder):
                 pairs.append((full_vid_path, sub_path))
         return pairs
 
@@ -1166,6 +1237,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 else:
                     log(f"[Subtitles] Loading subtitles: {os.path.basename(actual_srt)}...")
                     segments = parse_srt_file(actual_srt)
+                    dub_state["data"]["sub_path"] = actual_srt
             else:
                 log("[STT] Transcribing speech to text with Whisper...")
                 from faster_whisper import WhisperModel
@@ -1247,7 +1319,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 batch_dub_btn.config(state="normal")
                 cancel_btn.config(state="disabled")
 
-    def process_dub(is_batch=False):
+    def process_dub(is_batch=False, engine_selection=None):
+        tts_engine = None
         try:
             if not dub_state["data"].get("speakers"):
                 if not is_batch:
@@ -1261,12 +1334,17 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 cancel_btn.config(state="normal")
                 dub_state["cancel_requested"] = False
 
-            tgt_lang = lang_combo.get().strip()
+            tgt_lang, dub_engine, clone_engine = engine_selection or (lang_combo.get().strip(), *selected_engines())
+            validate_tts_language(dub_engine, tgt_lang)
+            validate_tts_language(clone_engine, tgt_lang)
             dub_state["data"]["target_lang"] = tgt_lang
 
             # Automatically check and sync with changes in the .srt file on disk
-            actual_srt = sub_entry.get().strip() or dub_state["data"].get("sub_path")
-            if actual_srt and os.path.exists(actual_srt):
+            actual_srt = dub_state["data"].get("sub_path")
+            if not is_batch:
+                actual_srt = sub_entry.get().strip() or actual_srt
+            subtitle_mtime = os.path.getmtime(actual_srt) if actual_srt and os.path.isfile(actual_srt) else None
+            if not is_batch and subtitle_mtime is not None:
                 disk_segments = parse_srt_file(actual_srt)
                 dub_state["data"]["subtitles"] = sync_subtitles_with_disk(
                     dub_state["data"].get("subtitles", []),
@@ -1278,7 +1356,18 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
             raw_subtitles = dub_state["data"].get("subtitles", [])
             spks_map = dub_state["data"].get("speakers", {})
-            subtitles = merge_continuous_subtitles(raw_subtitles, max_gap=0.40, speakers=spks_map)
+            voice_catalog = scan_voices_directory()
+            resolved_subtitles = []
+            for item in raw_subtitles:
+                active, voice, ref = resolve_voice_for_subtitle(
+                    item.get("assigned_voice"), item["speaker"], dub_state, lang_code=tgt_lang,
+                    default_engine=dub_engine, clone_engine=clone_engine,
+                    voice_override=item.get("voice_override", False), voices=voice_catalog,
+                )
+                if ref and active in ("higgs", "chatterbox"):
+                    ref = validate_dubbing_reference(ref, dub_state)
+                resolved_subtitles.append({**item, "synthesis_voice": (active, voice, ref)})
+            subtitles = merge_continuous_subtitles(resolved_subtitles, max_gap=0.40, speakers=spks_map)
 
             # Clean legacy index-based audio chunks (hash-based chunks are preserved)
             gen_dir = dub_state["folders"]["generated"]
@@ -1296,10 +1385,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                             except Exception:
                                 pass
 
-            eng_choice = engine_var.get()
-            dub_engine = "supertonic" if "Supertonic" in eng_choice else ("xtts" if "Klonovanie" in eng_choice else "edge")
-
-            dub_state["tts_engine"] = DynamicDubbingEngine(target_lang=tgt_lang, engine_type=dub_engine, state=dub_state)
+            tts_engine = DynamicDubbingEngine(target_lang=tgt_lang, engine_type=dub_engine, state=dub_state)
 
             total_subs = len(subtitles)
             generated_items = []
@@ -1324,13 +1410,23 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                         break
 
                 # Resolve TTS engine and voice for this specific subtitle line
-                assigned_v_str = item.get("assigned_voice", "")
-                act_engine, act_voice, act_ref_wav = resolve_voice_for_subtitle(assigned_v_str, spk, dub_state, lang_code=tgt_lang)
+                act_engine, act_voice, act_ref_wav = item["synthesis_voice"]
 
                 # Stable content-hash chunk naming (prevents line deletions from causing cascade re-generation)
                 import hashlib as _hashlib
                 _voice_key = act_voice or os.path.basename(act_ref_wav or "")
-                cache_sig = f"[{act_engine}:{_voice_key}]\n{text}".strip()
+                if act_engine in ("higgs", "chatterbox"):
+                    if act_ref_wav:
+                        reference = Path(act_ref_wav)
+                        _voice_key = f"{reference}:{reference.stat().st_mtime_ns}"
+                        transcript = reference.with_suffix(".txt")
+                        if act_engine == "higgs" and transcript.is_file():
+                            _voice_key += f":{transcript.stat().st_mtime_ns}"
+                    else:
+                        _voice_key = "default"
+                    cache_sig = f"[{act_engine}:{tgt_lang}:{_voice_key}:{allocated_time:.6f}]\n{text}".strip()
+                else:
+                    cache_sig = f"[{act_engine}:{_voice_key}]\n{text}".strip()
                 _chunk_hash = _hashlib.md5(cache_sig.encode("utf-8")).hexdigest()[:12]
                 # Backward compatibility: reuse legacy sub_{sub_id} audio chunk if identical
                 _old_key = item.get("audio_chunk_key", f"sub_{sub_id:05d}")
@@ -1364,10 +1460,10 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     new_lines_count += 1
                     log(f"[Synthesis ({act_engine})] ({idx+1}/{total_subs}) [{spk} | {act_voice or os.path.basename(act_ref_wav or '')}] '{text[:35]}...'")
                     
-                    _, persona_eq = dub_state["tts_engine"].generate_speech(
+                    _, persona_eq = tts_engine.generate_speech(
                         text=text,
                         spk_id=spk,
-                        ref_voice_wav=act_ref_wav if act_engine == "xtts" else None,
+                        ref_voice_wav=act_ref_wav,
                         output_wav_path=raw_wav,
                         target_duration=allocated_time,
                         log_cb=log,
@@ -1386,7 +1482,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 prog_var.config(value=int((idx + 1) / max(1, total_subs) * 75))
 
             log(f"[Synthesis] Done: {cached_lines_count} lines loaded from cache, {new_lines_count} newly synthesized.")
-            dub_state["tts_engine"].unload_model()
+            tts_engine.unload_model()
+            tts_engine = None
 
             if dub_state["cancel_requested"]:
                 log("[Dubbing] Dubbing was cancelled by user.")
@@ -1433,15 +1530,25 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             log(f"[Mixer] Applying Master Pass-through (Dubbing: {int(d_vol*100)}%, Background: {int(b_vol*100)}%, Ducking: {int(duck_val*100)}%)...")
             create_adaptive_master_mix(orig_audio, bgm_audio, dialogue_track, generated_items, mixed_master_wav, dlg_vol=d_vol, bg_vol=b_vol, ducking=duck_val)
 
-            ts_str = time.strftime("%Y%m%d_%H%M%S")
             base_vname = os.path.splitext(os.path.basename(v_path))[0]
-            out_video = os.path.join(dub_state["folders"]["output"], f"{base_vname}_dubbed_{tgt_lang}_{ts_str}.mkv")
+            timestamp = int(time.time())
+            output_root = Path(SCRIPT_DIR).resolve()
+            while True:
+                ts_str = time.strftime("%Y%m%d_%H%M%S", time.localtime(timestamp))
+                out_video = output_root / f"{base_vname}_dubbed_{tgt_lang}_{ts_str}.mkv"
+                if not out_video.exists() and not out_video.is_symlink():
+                    break
+                timestamp += 1
 
             src_audio_idx = dub_state["data"].get("source_audio_index", 0)
-            mix_and_export_video(v_path, mixed_master_wav, out_video, target_lang=tgt_lang, source_audio_index=src_audio_idx)
+            mix_and_export_video(v_path, mixed_master_wav, str(out_video), target_lang=tgt_lang, source_audio_index=src_audio_idx)
 
             prog_var.config(value=100)
             dub_state["data"]["steps_completed"]["final_export"] = True
+            dub_state["data"]["dub_export"] = {
+                "filename": out_video.name, "language": tgt_lang, "engine": dub_engine,
+                "clone_model": clone_engine, "subtitle_mtime": subtitle_mtime,
+            }
             save_project(dub_state["data"], dub_state["proj_file"])
 
             log(f"[Done] Video created: {out_video}")
@@ -1455,6 +1562,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 messagebox.showerror("Error", f"Error during dubbing:\n{str(e)}")
             return False
         finally:
+            if tts_engine is not None:
+                tts_engine.unload_model()
             if not is_batch:
                 analyze_btn.config(state="normal")
                 dub_btn.config(state="normal")
@@ -1581,6 +1690,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
             log(f"[Batch] Scanning folder: {folder_to_scan}")
             tgt_lang = lang_combo.get().strip()
+            default_engine, clone_engine = selected_engines()
             pairs = scan_directory_for_video_pairs(folder_to_scan, target_lang=tgt_lang)
 
             if not pairs and folder_to_scan != SCRIPT_DIR:
@@ -1614,7 +1724,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     break
 
                 # Check: if video is already dubbed and .srt is unchanged, skip
-                if not force_reanalyze_var.get() and is_batch_video_up_to_date(vid_file, sub_file, tgt_lang):
+                if not force_reanalyze_var.get() and is_batch_video_up_to_date(vid_file, sub_file, tgt_lang, default_engine, clone_engine):
                     log(f"[Batch] ({b_idx + 1}/{total_videos}) Video {os.path.basename(vid_file)} already up to date (.srt unchanged). Skipping.")
                     completed_count += 1
                     continue
@@ -1634,15 +1744,17 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
                 # Step 1: Character Analysis & Audio Separation
                 ok_analyze = process_analyze(vid_file, srt_p=sub_file, is_batch=True)
-                if not ok_analyze or dub_state["cancel_requested"]:
-                    log(f"[Batch] Analysis cancelled or failed for {os.path.basename(vid_file)}.")
+                if dub_state["cancel_requested"]:
                     break
+                if not ok_analyze:
+                    raise RuntimeError(f"Analysis failed for {os.path.basename(vid_file)}. See the log for details.")
 
                 # Step 2: Speech Synthesis & Video Export
-                ok_dub = process_dub(is_batch=True)
-                if not ok_dub or dub_state["cancel_requested"]:
-                    log(f"[Batch] Dubbing cancelled or failed for {os.path.basename(vid_file)}.")
+                ok_dub = process_dub(is_batch=True, engine_selection=(tgt_lang, default_engine, clone_engine))
+                if dub_state["cancel_requested"]:
                     break
+                if not ok_dub:
+                    raise RuntimeError(f"Dubbing failed for {os.path.basename(vid_file)}. See the log for details.")
 
                 completed_count += 1
                 log(f"[Batch] ({b_idx + 1}/{total_videos}) COMPLETED: {os.path.basename(vid_file)}")
@@ -1720,6 +1832,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
     update_tab1_voices_dropdown()
     update_spk_voices_dropdown()
+    root.after_idle(refresh_video_list)
 
     return {
         "tab_frame": tab_dubbing,

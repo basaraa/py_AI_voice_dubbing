@@ -20,6 +20,8 @@ of this software. By using this tool you agree to comply with all applicable law
 
 import os
 
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+
 # ==============================================================================
 # 0. CPU USAGE OPTIMIZATION (ONNX Runtime & OpenMP Thread-Spinning Fix)
 # Must run before importing any heavy scientific libraries!
@@ -52,6 +54,9 @@ import sounddevice as sd
 import edge_tts
 import torch
 import torch.nn.functional as F
+
+from modules.bootstrap import ensure_tts_dependencies
+ensure_tts_dependencies()
 
 # Patch pre ONNX Runtime na elimináciu spin-loopu v pozadí
 try:

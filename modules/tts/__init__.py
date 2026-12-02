@@ -1,18 +1,45 @@
 from modules.config import *
-from modules.audio_utils import clear_vram, get_all_available_voices, run_cmd
+from modules.audio_utils import clear_vram, get_all_available_voices, run_cmd, validate_dubbing_reference
 from modules.tts.supertonic_engine import load_supertonic_model, synthesize_supertonic
 from modules.tts.edge_engine import get_default_edge_voice, synth_edge_async
 from modules.tts.xtts_engine import load_xtts_model, synthesize_xtts
+from modules.tts.higgs_engine import load_higgs_model, synthesize_higgs
+from modules.tts.chatterbox_engine import CHATTERBOX_CHECKPOINTS, load_chatterbox_model, synthesize_chatterbox
+
+
+def validate_tts_language(engine_type, target_lang):
+    if engine_type == "higgs" and target_lang not in ("cs", "ja"):
+        raise ValueError("Higgs V3 is available for Czech (cs) and Japanese (ja) in this app.")
+    if engine_type == "chatterbox" and target_lang not in CHATTERBOX_CHECKPOINTS:
+        raise ValueError("Chatterbox is available for Czech (cs) and Japanese (ja) in this app.")
 
 
 class DynamicDubbingEngine:
     def __init__(self, target_lang="cs", engine_type="supertonic", state=None):
         self.target_lang = target_lang
-        self.engine_type = engine_type  # "supertonic", "edge", "xtts"
+        self.engine_type = engine_type
         self.state = state or {}
         self.xtts_model = None
         self.supertonic_model = None
         self.supertonic_styles = {}
+        self.higgs_model = None
+        self.chatterbox_model = None
+        self.chatterbox_lang = None
+
+    def _release_other_gpu_models(self, active_engine):
+        released = False
+        if active_engine != "xtts" and self.xtts_model is not None:
+            self.xtts_model = None
+            released = True
+        if active_engine != "higgs" and self.higgs_model is not None:
+            self.higgs_model = None
+            released = True
+        if active_engine != "chatterbox" and self.chatterbox_model is not None:
+            self.chatterbox_model = None
+            self.chatterbox_lang = None
+            released = True
+        if released:
+            clear_vram()
 
     def ensure_supertonic_loaded(self, log_cb=print):
         if self.supertonic_model is None:
@@ -51,7 +78,30 @@ class DynamicDubbingEngine:
 
         active_engine = explicit_engine if explicit_engine else self.engine_type
 
-        if active_engine in ("xtts", "clone") or (ref_voice_wav and os.path.exists(ref_voice_wav) and active_engine == "clone"):
+        validate_tts_language(active_engine, self.target_lang)
+        if active_engine == "higgs":
+            self._release_other_gpu_models("higgs")
+            if self.higgs_model is None:
+                self.higgs_model = load_higgs_model(log_cb=log_cb)
+            synthesize_higgs(self.higgs_model, text, ref_voice_wav, output_wav_path, log_cb=log_cb)
+            return output_wav_path, "neutral"
+
+        if active_engine == "chatterbox":
+            self._release_other_gpu_models("chatterbox")
+            if self.chatterbox_model is not None and self.chatterbox_lang != self.target_lang:
+                self.chatterbox_model = None
+                self.chatterbox_lang = None
+                clear_vram()
+            if self.chatterbox_model is None:
+                self.chatterbox_model = load_chatterbox_model(self.target_lang, log_cb=log_cb)
+                self.chatterbox_lang = self.target_lang
+            synthesize_chatterbox(self.chatterbox_model, text, ref_voice_wav, self.target_lang, output_wav_path)
+            return output_wav_path, "neutral"
+
+        if active_engine in ("xtts", "clone"):
+            if not ref_voice_wav or not os.path.isfile(ref_voice_wav):
+                raise ValueError(f"Select a reference voice for {spk_id} to use XTTS-v2.")
+            self._release_other_gpu_models("xtts")
             log_cb(f"[Voice Cloner] Cloning voice for {spk_id} from reference: {os.path.basename(ref_voice_wav)}")
             self.ensure_xtts_loaded(log_cb=log_cb)
             synthesize_xtts(self.xtts_model, text, ref_voice_wav, self.target_lang, output_wav_path, speed=calc_speed, log_cb=log_cb)
@@ -74,19 +124,28 @@ class DynamicDubbingEngine:
             return output_wav_path, "neutral"
 
     def unload_model(self):
+        self.xtts_model = None
+        self.supertonic_model = None
+        self.supertonic_styles.clear()
+        self.higgs_model = None
+        self.chatterbox_model = None
+        self.chatterbox_lang = None
         clear_vram()
 
 
 # UKÁŽKA A PREHRÁVANIE SAMPLOV HLASOV
 # ==============================================================================
 
-def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print):
+def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print, voice_info=None, clone_model="xtts"):
     """
     Auditions any selected voice (Supertonic, Edge-TTS, or Custom Clone).
     Uses localized sample sentences and disk caching for instant 0ms playback.
     """
-    cat, v_map = get_all_available_voices(target_lang)
-    info = v_map.get(voice_label)
+    if voice_info:
+        info, v_map = voice_info, {}
+    else:
+        _, v_map = get_all_available_voices(target_lang)
+        info = v_map.get(voice_label)
 
     # Fallback matching: handles format differences like "⚡ Supertonic [M1]" vs "⚡ [Supertonic] M1"
     if not info and voice_label:
@@ -132,6 +191,24 @@ def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print):
         "en": "This is a voice sample for video dubbing."
     }
     sample_txt = localized_samples.get(lang_code, localized_samples["en"])
+
+    model_type = clone_model if info["type"] == "clone" else info["type"]
+    if model_type in ("higgs", "chatterbox"):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        engine = DynamicDubbingEngine(target_lang=lang_code, engine_type=model_type)
+        try:
+            reference = validate_dubbing_reference(info["path"], {}) if info["type"] == "clone" else None
+            with TemporaryDirectory(prefix="tts_preview_") as folder:
+                wav = str(Path(folder) / "preview.wav")
+                engine.generate_speech(sample_txt, "Narrator", reference, wav, log_cb=log_cb)
+                data, sr = sf.read(wav)
+            sd.stop()
+            sd.play(data, sr)
+            return True, f"Playing {voice_label} preview."
+        finally:
+            engine.unload_model()
 
     if info["type"] == "clone":
         v_path = info.get("path")

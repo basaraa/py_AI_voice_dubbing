@@ -22,7 +22,7 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
     parent_notebook.add(tab_narration, text=" 🎙️ 2. Text Narration & Multi-Voice Speech ")
 
     # Mode selector header
-    tab2_mode_f = ttk.LabelFrame(tab_narration, text=" Narration Mode / Režim prednesu ", padding=5)
+    tab2_mode_f = ttk.LabelFrame(tab_narration, text=" Narration Mode ", padding=5)
     tab2_mode_f.pack(fill="x", padx=10, pady=(4, 2))
 
     tab2_mode_var = tk.StringVar(value="single")
@@ -41,7 +41,7 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
 
     ttk.Radiobutton(
         tab2_mode_f,
-        text="🎙️ Single Text / Subtitle Narration (Pôvodný režim prednesu)",
+        text="🎙️ Single Text / Subtitle Narration",
         variable=tab2_mode_var,
         value="single",
         command=on_tab2_mode_changed
@@ -49,11 +49,24 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
 
     ttk.Radiobutton(
         tab2_mode_f,
-        text="📁 Multi-File Dubbing (.txt / .srt dávkový dabing)",
+        text="📁 Multi-File Dubbing (.txt / .srt)",
         variable=tab2_mode_var,
         value="multi",
         command=on_tab2_mode_changed
     ).pack(side="left", padx=15)
+
+    clone_models = {
+        "XTTS-v2": "xtts",
+        "Higgs TTS 3 (CS / JA)": "higgs",
+        "Chatterbox (CS / JA)": "chatterbox",
+    }
+    ttk.Label(tab2_mode_f, text="Clone Model").pack(side="left", padx=(15, 4))
+    clone_combo = ttk.Combobox(tab2_mode_f, values=tuple(clone_models), width=25, state="readonly")
+    clone_combo.current(0)
+    clone_combo.pack(side="left")
+
+    def get_clone_model():
+        return clone_models[clone_combo.get()]
 
     # Initialize child sub-tabs
     single_ctrl = create_tab2_single_text(
@@ -61,7 +74,8 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
         root=root,
         log_cb=log_cb,
         prog_var=prog_var,
-        on_voice_added=on_voice_added
+        on_voice_added=on_voice_added,
+        get_clone_model=get_clone_model,
     )
 
     multi_ctrl = create_tab2_multi_file(
@@ -70,7 +84,8 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
         log_cb=log_cb,
         prog_var=prog_var,
         status_lbl=status_lbl,
-        vram_lbl=vram_lbl
+        vram_lbl=vram_lbl,
+        get_clone_model=get_clone_model,
     )
 
     # Pack single mode by default

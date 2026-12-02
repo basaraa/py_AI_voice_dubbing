@@ -18,7 +18,7 @@ from modules.audio_utils import (
     trim_audio_silence,
     convert_to_mp3_160k,
     get_audio_duration,
-    get_or_create_reference_transcription
+    validate_dubbing_reference,
 )
 from modules.tts import DynamicDubbingEngine
 
@@ -34,7 +34,8 @@ def synthesize_narration_to_mp3(
     log_cb=print,
     progress_cb=None,
     cancel_check=None,
-    log_prefix="[Narration]"
+    log_prefix="[Narration]",
+    clone_model="xtts",
 ):
     """
     Synthesizes a list of sentence items into a single normalized 160 kbps MP3 file.
@@ -87,9 +88,18 @@ def synthesize_narration_to_mp3(
             v_id = v_info.get("voice_id")
             v_label = item.get("voice_label") or str(v_id or v_type)
             ref_wav = v_info.get("path") if v_type == "clone" else None
+            synthesis_engine = clone_model if v_type == "clone" and clone_model != "xtts" else v_type
 
-            if ref_wav and os.path.exists(ref_wav):
-                get_or_create_reference_transcription(ref_wav, log_cb=log_cb)
+            cache_voice = v_id or os.path.basename(ref_wav or "")
+            if synthesis_engine in ("higgs", "chatterbox") and v_type == "clone":
+                if not ref_wav:
+                    raise ValueError(f"Reference audio is missing for {v_label}.")
+                ref_wav = validate_dubbing_reference(ref_wav, {})
+                cache_voice = f"{ref_wav}:{os.stat(ref_wav).st_mtime_ns}"
+                transcript = os.path.splitext(ref_wav)[0] + ".txt"
+                if synthesis_engine == "higgs" and os.path.isfile(transcript):
+                    cache_voice += f":{os.stat(transcript).st_mtime_ns}"
+                v_label = f"{synthesis_engine} / {v_label}"
 
             if disable_chunks:
                 fd, tmp_piece = tempfile.mkstemp(prefix="tts_ephemeral_", suffix=".wav")
@@ -106,7 +116,7 @@ def synthesize_narration_to_mp3(
                         target_duration=None,
                         log_cb=log_cb,
                         explicit_voice=v_id,
-                        explicit_engine=v_type,
+                        explicit_engine=synthesis_engine,
                         speed=speed_val
                     )
                     if os.path.exists(tmp_piece) and os.path.getsize(tmp_piece) > 1000:
@@ -121,7 +131,7 @@ def synthesize_narration_to_mp3(
                         except OSError:
                             pass
             else:
-                voice_sig = f"[{v_type}:{v_id or os.path.basename(ref_wav or '')}:{speed_val}:{lang_code}]"
+                voice_sig = f"[{synthesis_engine}:{cache_voice}:{speed_val}:{lang_code}]"
                 cache_content = f"{voice_sig}\n{chunk_text}".strip()
                 cache_hash = hashlib.md5(cache_content.encode("utf-8")).hexdigest()[:16]
 
@@ -153,7 +163,7 @@ def synthesize_narration_to_mp3(
                         target_duration=None,
                         log_cb=log_cb,
                         explicit_voice=v_id,
-                        explicit_engine=v_type,
+                        explicit_engine=synthesis_engine,
                         speed=speed_val
                     )
                     try:

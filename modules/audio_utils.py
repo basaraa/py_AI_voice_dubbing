@@ -1,4 +1,5 @@
 from modules.config import *
+from pathlib import Path
 
 # ==============================================================================
 # 1. AUDIO & SYSTEM UTILITIES
@@ -9,9 +10,9 @@ def run_cmd(cmd, check=True):
     if os.name == 'nt':
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, startupinfo=startupinfo)
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, startupinfo=startupinfo, shell=False)
     if check and p.returncode != 0:
-        raise RuntimeError(f"Chyba príkazu: {' '.join(cmd)}\nStderr: {p.stderr}")
+        raise RuntimeError(f"Command failed: {' '.join(cmd)}\nStderr: {p.stderr}")
     return p
 
 def convert_to_mp3_160k(input_audio, output_mp3):
@@ -261,24 +262,52 @@ def get_all_available_voices(target_lang="cs"):
 
     return catalog, v_map
 
-def resolve_voice_for_subtitle(assigned_voice_str, spk, state, lang_code="cs"):
+def get_narration_voice_catalog(target_lang):
+    """Include voices synthesized directly by the local models in Tab 2."""
+    catalog, voice_map = get_all_available_voices(target_lang)
+    if target_lang in ("cs", "ja"):
+        chatterbox_label = "Chatterbox V3" if target_lang == "ja" else "Chatterbox Czech (Community)"
+        catalog[1:1] = ("Higgs TTS 3", chatterbox_label)
+        for label, engine in (("Higgs TTS 3", "higgs"), (chatterbox_label, "chatterbox")):
+            voice_map[label] = {"type": engine, "label": label}
+    return catalog, voice_map
+
+
+def resolve_voice_for_subtitle(assigned_voice_str, spk, state, lang_code="cs",
+                               default_engine="supertonic", clone_engine="xtts",
+                               voice_override=False, voices=None):
     """
     Evaluates the assigned voice string for a subtitle line or falls back to the character's default voice.
     Returns a tuple: (engine_type, explicit_voice, ref_voice_wav)
-    where engine_type is 'supertonic', 'edge', or 'xtts'.
+    Explicit line voices take precedence over the character and engine defaults.
     """
     speakers = state.get("data", {}).get("speakers", {})
     spk_info = speakers.get(spk, {})
-    voices_dict = scan_voices_directory()
     label = (assigned_voice_str or "").strip()
+    custom_voice = spk_info.get("custom_voice_path")
+    supertonic_voice = spk_info.get("supertonic_voice") or (
+        "F1" if spk_info.get("avg_f0", 140.0) >= 175.0 else "M1"
+    )
 
-    # Custom clone
-    if "klon" in label.lower() or "vlastný" in label.lower():
-        for vname, vpath in voices_dict.items():
-            if vname.lower() in label.lower():
-                return "xtts", None, vpath
-        if spk_info.get("custom_voice_path") and os.path.exists(spk_info["custom_voice_path"]):
-            return "xtts", None, spk_info["custom_voice_path"]
+    clone_label = re.search(r"\[(?:clone|klon)\]\s*(.+)", label, re.IGNORECASE)
+    if clone_label:
+        name = clone_label.group(1).casefold()
+        catalog = scan_voices_directory() if voices is None else voices
+        ref_voice = next((path for voice, path in catalog.items() if voice.casefold() == name), None)
+        if ref_voice or custom_voice:
+            return clone_engine, None, ref_voice or custom_voice
+        raise ValueError(f"Reference voice '{clone_label.group(1)}' was not found for {spk}.")
+
+    automatic_voice = not voice_override and label == f"⚡ Supertonic [{supertonic_voice}]"
+    if not label or automatic_voice:
+        if custom_voice:
+            return clone_engine, None, custom_voice
+        if default_engine in ("higgs", "chatterbox", "xtts"):
+            reference = next((path for path in (spk_info.get("voice_path"), spk_info.get("preview_file"))
+                              if path and os.path.isfile(path)), None)
+            return default_engine, None, reference
+        if default_engine == "edge":
+            return "edge", None, None
 
     # Supertonic
     if "supertonic" in label.lower() or re.search(r'\b([MF][1-5])\b', label):
@@ -302,15 +331,44 @@ def resolve_voice_for_subtitle(assigned_voice_str, spk, state, lang_code="cs"):
         else:
             return "edge", "en-US-JennyNeural" if is_fem else "en-US-GuyNeural", None
 
-    # Predvolený fallback podľa postavy (Supertonic ako default)
-    if spk_info.get("custom_voice_path") and os.path.exists(spk_info["custom_voice_path"]):
-        return "xtts", None, spk_info["custom_voice_path"]
+    if custom_voice:
+        return clone_engine, None, custom_voice
+    return "supertonic", supertonic_voice, None
 
-    st_v = spk_info.get("supertonic_voice")
-    if not st_v:
-        avg_f0 = spk_info.get("avg_f0", 140.0)
-        st_v = "F1" if avg_f0 >= 175.0 else "M1"
-    return "supertonic", st_v, None
+
+def validate_dubbing_reference(reference, state):
+    """Keep local synthesis references within the voice library or project samples."""
+    path = Path(reference).resolve(strict=True)
+    allowed_folders = [VOICES_DIR]
+    project_samples = state.get("folders", {}).get("speakers")
+    if project_samples:
+        allowed_folders.append(project_samples)
+    if not path.is_file() or not any(path.is_relative_to(Path(folder).resolve()) for folder in allowed_folders):
+        raise ValueError("Reference audio must be in the voices folder or the project's speaker folder.")
+    return str(path)
+
+
+def convert_dubbing_reference(reference, output_path):
+    """Prepare a short mono PCM reference for a local voice model."""
+    run_cmd(["ffmpeg", "-y", "-i", reference, "-t", "10",
+             "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", str(output_path)])
+
+
+def get_cached_tts_files(repo_id, filenames, log_cb=print, revision=None):
+    """Fetch missing model files into the standard Hugging Face cache."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    files = {}
+    for filename in filenames:
+        options = {"repo_id": repo_id, "filename": filename, "revision": revision, "token": False}
+        try:
+            path = hf_hub_download(**options, local_files_only=True)
+        except LocalEntryNotFoundError:
+            log_cb(f"[Model Download] {repo_id}/{filename}")
+            path = hf_hub_download(**options)
+        files[filename] = Path(path)
+    return files
 
 def sort_treeview(tree, col, sort_state_dict):
     """

@@ -23,14 +23,15 @@ from modules.config import (
     SCRIPT_DIR, VOICES_DIR, SAMPLE_RATE
 )
 from modules.audio_utils import (
-    run_cmd, get_all_available_voices, sort_treeview
+    run_cmd, get_narration_voice_catalog, sort_treeview
 )
 from modules.subtitles import extract_clean_text_from_srt, split_text_into_sentences_list
 from modules.tts import play_any_voice_sample
 from modules.narration_core import synthesize_narration_to_mp3
 
 
-def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_voice_added=None):
+def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_voice_added=None,
+                            get_clone_model=lambda: "xtts"):
     """
     Procedurally creates the Single Text Narration UI inside parent_frame.
     """
@@ -45,7 +46,7 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
     # --------------------------------------------------------------------------
     # 1. TOP BAR: Language, Default Voice, Speed, Custom Voice
     # --------------------------------------------------------------------------
-    narr_top = ttk.LabelFrame(parent_frame, text=" 1. Language & Default Voice (Supertonic, Edge & Clone) ", padding=8)
+    narr_top = ttk.LabelFrame(parent_frame, text=" 1. Language & Default Voice ", padding=8)
     narr_top.pack(fill="x", padx=10, pady=3)
 
     cfg_bar = ttk.Frame(narr_top)
@@ -70,33 +71,55 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
     speed_combo.set("1.0")
     speed_combo.pack(side="left", padx=2)
 
+    ttk.Label(cfg_bar, text="Sentences/chunk:").pack(side="left", padx=(12, 2))
+    chunk_sentences_var = tk.IntVar(value=1)
+    chunk_sentences_spin = ttk.Spinbox(
+        cfg_bar, from_=1, to=10, width=3, textvariable=chunk_sentences_var,
+        state="readonly", command=lambda: parse_and_update_tab2_phrases(force_default=False),
+    )
+    chunk_sentences_spin.pack(side="left", padx=2)
+
     def update_narr_voices_dropdown(event=None):
         nonlocal voice_mapping_tab2
-        cat, vmap = get_all_available_voices(narr_lang_combo.get().split()[0])
+        cat, vmap = get_narration_voice_catalog(narr_lang_combo.get().split()[0])
+        for combo in (voice_combo, phrase_voice_combo):
+            selection = combo.get()
+            combo["values"] = cat
+            if selection not in vmap:
+                prev_type = voice_mapping_tab2.get(selection, {}).get("type")
+                if prev_type == "chatterbox":
+                    selection = next((label for label, info in vmap.items() if info["type"] == prev_type), cat[0])
+                else:
+                    selection = cat[0]
+                combo.set(selection)
         voice_mapping_tab2 = vmap
-        voice_combo['values'] = cat
-        if cat and not voice_combo.get():
-            voice_combo.set(cat[0])
-        phrase_voice_combo['values'] = cat
-        if cat and not phrase_voice_combo.get():
-            phrase_voice_combo.set(cat[0])
 
     narr_lang_combo.bind(
         "<<ComboboxSelected>>",
         lambda e: [update_narr_voices_dropdown(), parse_and_update_tab2_phrases(force_default=False)]
     )
+    voice_combo.bind("<<ComboboxSelected>>", lambda e: parse_and_update_tab2_phrases())
 
     btn_voice_row = ttk.Frame(narr_top)
     btn_voice_row.pack(fill="x", pady=(4, 2))
 
-    def play_tab2_voice():
-        chosen = voice_combo.get()
+    def preview_voice(chosen):
         if not chosen:
             messagebox.showwarning("Voice", "Please select a voice from the list.")
             return
-        ok, msg = play_any_voice_sample(chosen, target_lang=narr_lang_combo.get().split()[0], log_cb=log_cb)
-        if not ok:
-            messagebox.showwarning("Upozornenie", msg)
+        language = narr_lang_combo.get().split()[0]
+        info = voice_mapping_tab2.get(chosen)
+        clone_model = get_clone_model()
+
+        def worker():
+            try:
+                ok, msg = play_any_voice_sample(chosen, language, log_cb, info, clone_model)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            if not ok:
+                root.after(0, messagebox.showwarning, "Voice Preview", msg)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def add_custom_voice_tab2():
         fn = filedialog.askopenfilename(filetypes=[("Audio Files", "*.wav *.mp3 *.flac *.ogg *.m4a")])
@@ -115,7 +138,7 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
                 on_voice_added()
             messagebox.showinfo("Success", f"Voice added to ./voices/{clean_name}")
 
-    ttk.Button(btn_voice_row, text="▶ Preview Default Voice", command=play_tab2_voice).pack(side="left", padx=3)
+    ttk.Button(btn_voice_row, text="▶ Preview Default Voice", command=lambda: preview_voice(voice_combo.get())).pack(side="left", padx=3)
     ttk.Button(btn_voice_row, text="➕ Add Custom Voice (.wav/.mp3)", command=add_custom_voice_tab2).pack(side="left", padx=3)
     ttk.Button(btn_voice_row, text="📁 Open voices/ Folder", command=lambda: os.startfile(VOICES_DIR) if os.name == 'nt' else subprocess.run(['xdg-open', VOICES_DIR])).pack(side="left", padx=3)
 
@@ -190,12 +213,13 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
                 phrase_tree.delete(r)
             return
 
-        sentences = split_text_into_sentences_list(raw_text)
-        cur_cat, cur_map = get_all_available_voices(narr_lang_combo.get().split()[0])
+        try:
+            per_chunk = max(1, int(chunk_sentences_var.get()))
+        except (TypeError, ValueError, tk.TclError):
+            per_chunk = 1
+        sentences = split_text_into_sentences_list(raw_text, sentences_per_chunk=per_chunk)
         def_label = voice_combo.get()
-        if not def_label and cur_cat:
-            def_label = cur_cat[0]
-        def_info = cur_map.get(def_label, {"type": "supertonic", "voice_id": "M1", "label": def_label})
+        def_info = voice_mapping_tab2[def_label]
 
         old_by_idx = {i: p for i, p in enumerate(narr_phrases)}
         old_by_text = {p["text"].strip(): p for p in narr_phrases}
@@ -206,19 +230,20 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
             v_label = def_label
             v_info = def_info
 
-            if not force_default:
-                if idx in old_by_idx and old_by_idx[idx]["text"].strip() == s_clean:
-                    v_label = old_by_idx[idx]["voice_label"]
-                    v_info = old_by_idx[idx]["voice_info"]
-                elif s_clean in old_by_text:
-                    v_label = old_by_text[s_clean]["voice_label"]
-                    v_info = old_by_text[s_clean]["voice_info"]
+            previous = old_by_idx.get(idx)
+            if not previous or previous["text"].strip() != s_clean:
+                previous = old_by_text.get(s_clean)
+            overridden = not force_default and bool(previous and previous.get("voice_override"))
+            if overridden:
+                v_label = previous["voice_label"]
+                v_info = previous["voice_info"]
 
             new_phrases.append({
                 "id": idx + 1,
                 "text": s_clean,
                 "voice_label": v_label,
-                "voice_info": v_info
+                "voice_info": v_info,
+                "voice_override": overridden,
             })
 
         narr_phrases.clear()
@@ -240,14 +265,14 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
             messagebox.showinfo("Voice", "Please select a voice from the dropdown list.")
             return
 
-        cur_cat, cur_map = get_all_available_voices(narr_lang_combo.get().split()[0])
-        chosen_info = cur_map.get(chosen, {"type": "supertonic", "voice_id": "M1", "label": chosen})
+        chosen_info = voice_mapping_tab2[chosen]
 
         phrase_dict = {str(p["id"]): p for p in narr_phrases}
         for item_id in sel:
             if str(item_id) in phrase_dict:
                 phrase_dict[str(item_id)]["voice_label"] = chosen
                 phrase_dict[str(item_id)]["voice_info"] = chosen_info
+                phrase_dict[str(item_id)]["voice_override"] = True
             phrase_tree.set(item_id, "voice", chosen)
 
         log_cb(f"[Narration] Voice '{chosen}' assigned to {len(sel)} sentences.")
@@ -256,19 +281,10 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
         parse_and_update_tab2_phrases(force_default=True)
         log_cb("[Narration] Default voice applied to all sentences.")
 
-    def play_tab2_phrase_voice_preview():
-        chosen = phrase_voice_combo.get()
-        if not chosen:
-            messagebox.showinfo("Voice", "Please select a voice from the dropdown list.")
-            return
-        ok, msg = play_any_voice_sample(chosen, target_lang=narr_lang_combo.get().split()[0], log_cb=log_cb)
-        if not ok:
-            messagebox.showwarning("Upozornenie", msg)
-
     ttk.Button(phrase_toolbar, text="✓ Apply to Selected (Ctrl/Shift)", style="Accent.TButton", command=assign_voice_to_selected_phrases).pack(side="left", padx=4)
     ttk.Button(phrase_toolbar, text="🔄 Parse Sentences", command=lambda: parse_and_update_tab2_phrases(force_default=False)).pack(side="left", padx=3)
     ttk.Button(phrase_toolbar, text="↺ Reset All to Default", command=reset_all_phrases_to_default).pack(side="left", padx=3)
-    ttk.Button(phrase_toolbar, text="▶ Preview Voice", command=play_tab2_phrase_voice_preview).pack(side="left", padx=3)
+    ttk.Button(phrase_toolbar, text="▶ Preview Voice", command=lambda: preview_voice(phrase_voice_combo.get())).pack(side="left", padx=3)
     ttk.Button(phrase_toolbar, text="Select All", command=lambda: phrase_tree.selection_set(phrase_tree.get_children())).pack(side="left", padx=3)
 
     phrase_columns = ("id", "voice", "text")
@@ -323,30 +339,31 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
     narr_cancel_btn = ttk.Button(narr_action_f, text="⏹ Cancel", state="disabled")
     narr_cancel_btn.pack(side="right", padx=5)
 
-    def task_generate_narration():
+    def start_narration():
+        parse_and_update_tab2_phrases()
+        if not narr_phrases:
+            messagebox.showerror("Error", "Input text is empty!")
+            return
+
+        narr_gen_btn.config(state="disabled")
+        narr_cancel_btn.config(state="normal")
+        narr_play_out_btn.config(state="disabled")
+        narr_save_btn.config(state="disabled")
+        narr_state["cancel_requested"] = False
+        if prog_var:
+            prog_var.config(value=5)
+        settings = (
+            list(narr_phrases), narr_lang_combo.get().split()[0].lower(),
+            speed_combo.get().strip() or "1.0", disable_chunks_var.get(), get_clone_model(),
+        )
+        threading.Thread(target=task_generate_narration, args=settings, daemon=True).start()
+
+    def task_generate_narration(sentences, lang_code, speed, disable_chunks, clone_model):
         try:
-            lang_code = narr_lang_combo.get().split()[0].lower()
-            speed = speed_combo.get().strip() or "1.0"
-
-            if not narr_phrases:
-                parse_and_update_tab2_phrases(force_default=False)
-
-            if not narr_phrases:
-                messagebox.showerror("Error", "Input text is empty!")
-                return
-
-            narr_gen_btn.config(state="disabled")
-            narr_cancel_btn.config(state="normal")
-            narr_play_out_btn.config(state="disabled")
-            narr_save_btn.config(state="disabled")
-            narr_state["cancel_requested"] = False
-            if prog_var:
-                prog_var.config(value=5)
-
-            log_cb(f"[Narration] Starting multi-voice narration ({len(narr_phrases)} sentences, Language: {lang_code})...")
+            log_cb(f"[Narration] Starting multi-voice narration ({len(sentences)} sentences, Language: {lang_code})...")
 
             ts = time.strftime("%Y%m%d_%H%M%S")
-            final_mp3 = os.path.join(SCRIPT_DIR, "output_narration", f"narration_{lang_code}_{ts}.mp3")
+            final_mp3 = os.path.join(SCRIPT_DIR, f"narration_{lang_code}_{ts}.mp3")
 
             def on_progress(done_idx, total_cnt):
                 if prog_var:
@@ -354,16 +371,17 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
                     root.after(0, lambda v=pct: prog_var.config(value=v))
 
             _, dur, cancelled = synthesize_narration_to_mp3(
-                sentence_items=narr_phrases,
+                sentence_items=sentences,
                 lang_code=lang_code,
                 output_mp3_path=final_mp3,
                 speed=speed,
                 pause_sec=0.05,
-                disable_chunks=disable_chunks_var.get(),
+                disable_chunks=disable_chunks,
                 log_cb=log_cb,
                 progress_cb=on_progress,
                 cancel_check=lambda: narr_state["cancel_requested"],
-                log_prefix="[Narration]"
+                log_prefix="[Narration]",
+                clone_model=clone_model,
             )
 
             if cancelled:
@@ -405,7 +423,7 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
             log_cb(f"[Saved] Narration saved to: {dest}")
             messagebox.showinfo("Saved", f"File saved:\n{dest}")
 
-    narr_gen_btn.config(command=lambda: threading.Thread(target=task_generate_narration, daemon=True).start())
+    narr_gen_btn.config(command=start_narration)
     narr_cancel_btn.config(command=lambda: narr_state.update({"cancel_requested": True}))
     narr_play_out_btn.config(command=play_narr_output)
     narr_save_btn.config(command=save_narr_output)
