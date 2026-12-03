@@ -54,18 +54,25 @@ def load_higgs_model(log_cb=print):
     precision = "4-bit NF4" if DEVICE == "cuda" else "BF16"
     log_cb(f"[Higgs TTS 3] Loading {precision} on {DEVICE.upper()}...")
 
+    from transformers.utils import logging as hf_logging
+
     # Only the reviewed architecture at HIGGS_REVISION gets this exception.
-    config = AutoConfig.from_pretrained(model_dir, local_files_only=True, trust_remote_code=True)
-    model_class = get_class_from_dynamic_module(
-        "modeling_higgs_multimodal_qwen3.HiggsMultimodalQwen3ForConditionalGeneration",
-        str(model_dir), local_files_only=True,
-    )
-    # The port uses the legacy list format. Transformers 5 expects target-to-source ties.
-    model_class._tied_weights_keys = {"audio_head.weight": "audio_embedding.weight"}
-    model, loading_info = model_class.from_pretrained(
-        model_dir, config=config, local_files_only=True,
-        use_safetensors=True, output_loading_info=True, **model_options,
-    )
+    prev_verbosity = hf_logging.get_verbosity()
+    hf_logging.set_verbosity_error()
+    try:
+        config = AutoConfig.from_pretrained(model_dir, local_files_only=True, trust_remote_code=True)
+        model_class = get_class_from_dynamic_module(
+            "modeling_higgs_multimodal_qwen3.HiggsMultimodalQwen3ForConditionalGeneration",
+            str(model_dir), local_files_only=True,
+        )
+        # The port uses the legacy list format. Transformers 5 expects target-to-source ties.
+        model_class._tied_weights_keys = {"audio_head.weight": "audio_embedding.weight"}
+        model, loading_info = model_class.from_pretrained(
+            model_dir, config=config, local_files_only=True,
+            use_safetensors=True, output_loading_info=True, **model_options,
+        )
+    finally:
+        hf_logging.set_verbosity(prev_verbosity)
     missing = set(loading_info["missing_keys"]) - {"audio_head.weight"}
     if missing:
         raise RuntimeError(f"Higgs checkpoint did not load completely: {', '.join(sorted(missing)[:5])}.")
@@ -122,8 +129,8 @@ def _sample_codebooks(logits_nv, temperature, top_p, top_k):
     return logits.softmax(dim=-1).multinomial(num_samples=1).squeeze(-1)
 
 
-def _detect_degenerate_tail(cb0_history, min_const_run=10, max_period=8, min_cycle_repeats=3):
-    """Detects constant, periodic, or low-entropy token loops at the tail of codebook 0."""
+def _detect_degenerate_tail(cb0_history, min_const_run=60, max_period=8):
+    """Detects true runaway loops (>=2.4s frozen/cyclic or >=3.4s low-entropy), ignoring speech pauses."""
     n = len(cb0_history)
     if n >= min_const_run:
         tail_val = cb0_history[-1]
@@ -133,7 +140,7 @@ def _detect_degenerate_tail(cb0_history, min_const_run=10, max_period=8, min_cyc
                 run += 1
             return run
     for period in range(2, max_period + 1):
-        repeats = 4 if period <= 4 else min_cycle_repeats
+        repeats = max(6, (min_const_run + period - 1) // period)
         span = period * repeats
         if n < span:
             continue
@@ -142,9 +149,9 @@ def _detect_degenerate_tail(cb0_history, min_const_run=10, max_period=8, min_cyc
             continue
         if all(cb0_history[-span + i] == cycle[i % period] for i in range(span)):
             return span
-    # Near-periodic / low-entropy drone: <= 6 unique tokens across 35 frames (1.4s).
-    if n >= 35 and len(set(cb0_history[-35:])) <= 6:
-        return 35
+    # Low-entropy drone: <= 5 unique tokens across 85 frames (3.4s).
+    if n >= 85 and len(set(cb0_history[-85:])) <= 5:
+        return 85
     return 0
 
 
@@ -279,7 +286,7 @@ def synthesize_higgs(state, text, ref_voice_wav, output_wav_path, log_cb=print):
 
     with torch.inference_mode():
         delayed_ref, ref_text = _prepare_reference(state, ref_voice_wav, output, log_cb=log_cb)
-        max_new_tokens = min(1200, max(120, int(len(clean_text) * 2.8) + 60))
+        max_new_tokens = min(1500, max(180, int(len(clean_text) * 4.0) + 100))
         audio = _generate_higgs_waveform(
             model, tokenizer, clean_text, delayed_ref, ref_text,
             max_new_tokens=max_new_tokens, temperature=0.8, top_p=0.95, top_k=50, log_cb=log_cb,
