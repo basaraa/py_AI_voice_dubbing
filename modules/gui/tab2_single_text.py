@@ -358,12 +358,29 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
         )
         threading.Thread(target=task_generate_narration, args=settings, daemon=True).start()
 
+    def _build_narration_stem(sentences, clone_model, lang_code):
+        v_info = (sentences[0].get("voice_info") if sentences else None) or {}
+        v_type = v_info.get("type", "supertonic")
+        if v_type == "clone":
+            raw_name = os.path.splitext(os.path.basename(v_info.get("path") or v_info.get("voice_id") or "voice"))[0]
+            engine_name = clone_model or "xtts"
+        elif v_type in ("higgs", "chatterbox"):
+            raw_name = "default"
+            engine_name = v_type
+        else:
+            raw_name = str(v_info.get("voice_id") or v_type)
+            engine_name = v_type
+        safe_voice = re.sub(r"[^\w\-]+", "_", raw_name).strip("_") or "voice"
+        safe_engine = re.sub(r"[^\w\-]+", "_", engine_name).strip("_") or "tts"
+        return f"{safe_voice}_{safe_engine}_{lang_code}"
+
     def task_generate_narration(sentences, lang_code, speed, disable_chunks, clone_model):
         try:
             log_cb(f"[Narration] Starting multi-voice narration ({len(sentences)} sentences, Language: {lang_code})...")
 
             ts = time.strftime("%Y%m%d_%H%M%S")
-            final_mp3 = os.path.join(SCRIPT_DIR, f"narration_{lang_code}_{ts}.mp3")
+            stem = _build_narration_stem(sentences, clone_model, lang_code)
+            final_mp3 = os.path.join(SCRIPT_DIR, f"{stem}_{ts}.mp3")
 
             def on_progress(done_idx, total_cnt):
                 if prog_var:

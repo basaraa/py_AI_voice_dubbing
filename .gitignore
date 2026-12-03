@@ -127,6 +127,7 @@ Thumbs.db
 *.sup
 *_ai_dub/
 voices/
+voices_creation/
 test*.txt
 speaker_profiles/*.npy
 speaker_profiles/profiles.json
