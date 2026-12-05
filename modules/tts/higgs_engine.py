@@ -183,6 +183,7 @@ def _generate_higgs_waveform(
 
     delay_count = 0
     eoc_countdown = None
+    eoc_step = 0
     rows = []
     cb0_history = []
     truncated = False
@@ -191,26 +192,38 @@ def _generate_higgs_waveform(
         logits_nv = model.audio_head(hidden_last).to(torch.float32)[0]
 
         if delay_count >= n_cb:
-            # Never emit BOC mid-stream; only codebook 0 may initiate EOC.
+            # Never emit BOC mid-stream.
             logits_nv[:, BOC_ID] = float("-inf")
-            if eoc_countdown is None and n_cb > 1:
-                logits_nv[1:, EOC_ID] = float("-inf")
+            if eoc_countdown is None:
+                if n_cb > 1:
+                    logits_nv[1:, EOC_ID] = float("-inf")
+            else:
+                # During EOC wind-down, active trailing codebooks must stay in codec vocab [0, 1024).
+                active_start = min(n_cb, eoc_step + 1)
+                if active_start < n_cb:
+                    logits_nv[active_start:, EOC_ID] = float("-inf")
 
-        codes_n = _sample_codebooks(logits_nv, temperature, top_p, top_k).to(torch.long)
-
-        if delay_count < n_cb:
-            next_cb = delay_count + 1
-            if next_cb < n_cb:
-                codes_n[next_cb:] = BOC_ID
-            delay_count += 1
-        elif eoc_countdown is not None:
+        if eoc_countdown is not None:
+            # Speech is already finished (cb0 emitted EOC); decode remaining delay-tail
+            # codebooks greedily so random sampling cannot inject a loud noise burst.
+            codes_n = logits_nv.argmax(dim=-1).to(torch.long)
+            codes_n[: min(n_cb, eoc_step + 1)] = EOC_ID
+            eoc_step += 1
             eoc_countdown -= 1
             if eoc_countdown <= 0:
                 break
-        elif int(codes_n[0].item()) == EOC_ID:
-            if n_cb <= 2:
-                break
-            eoc_countdown = n_cb - 2
+        else:
+            codes_n = _sample_codebooks(logits_nv, temperature, top_p, top_k).to(torch.long)
+            if delay_count < n_cb:
+                next_cb = delay_count + 1
+                if next_cb < n_cb:
+                    codes_n[next_cb:] = BOC_ID
+                delay_count += 1
+            elif int(codes_n[0].item()) == EOC_ID:
+                if n_cb <= 2:
+                    break
+                eoc_countdown = n_cb - 2
+                eoc_step = 1
 
         rows.append(codes_n.cpu())
 
@@ -240,9 +253,12 @@ def _generate_higgs_waveform(
         return torch.zeros(0, dtype=torch.float32)
     delayed_ln = torch.stack(rows, dim=0)
     codes_tn = _reverse_delay_pattern(delayed_ln)
+    if eoc_countdown is not None and not truncated and len(codes_tn) > 2:
+        # Drop the single final EOC-boundary frame to avoid DAC boundary pops.
+        codes_tn = codes_tn[:-1]
     audio = model._decode_codes(codes_tn)
-    if truncated and audio.numel() > 0:
-        fade = min(audio.numel(), max(1, int(0.005 * model.config.sample_rate)))
+    if audio.numel() > 0:
+        fade = min(audio.numel(), max(1, int(0.015 * model.config.sample_rate)))
         audio[-fade:] *= torch.linspace(1.0, 0.0, fade, dtype=audio.dtype)
     return audio
 
