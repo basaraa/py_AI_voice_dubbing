@@ -1,5 +1,5 @@
 from modules.config import *
-from modules.audio_utils import run_cmd, clear_vram, get_audio_duration, trim_audio_silence
+from modules.audio_utils import run_cmd, clear_vram, get_audio_duration, trim_audio_silence, get_video_audio_tracks
 
 # ==============================================================================
 # 6. COLLISION MANAGER & ADAPTIVE MASTER MIXER (PRESERVES BACKGROUND SOUNDS)
@@ -209,11 +209,20 @@ def create_adaptive_master_mix(orig_audio_path, bgm_audio_path, dialogue_track, 
     clear_vram()
     return output_path
     
-def mix_and_export_video(video_path, mixed_audio_track, output_video_path, target_lang="cs", source_audio_index=0):
+def mix_and_export_video(
+    video_path,
+    mixed_audio_track,
+    output_video_path,
+    target_lang="cs",
+    source_audio_index=0,
+    keep_existing_dubs=False,
+    extra_dub_source_path=None,
+):
     """
     Exports the video into an MKV container with multi-track audio:
       Track 1 (Default): Newly dubbed AI audio with language metadata
-      Track 2 (Optional): Selected source audio from input video preserved lossless
+      Track 2..N (Optional): Existing AI dubbing tracks when keep_existing_dubs=True
+      Last Track (Optional): Selected source audio from input video preserved lossless
     """
     lang_map = {
         "cs": "ces", "sk": "slk", "ja": "jpn", "en": "eng", "de": "deu", "pl": "pol"
@@ -222,22 +231,64 @@ def mix_and_export_video(video_path, mixed_audio_track, output_video_path, targe
     lang_title = f"AI Dubbing ({str(target_lang).upper()})"
     src_idx = int(source_audio_index) if source_audio_index is not None else 0
 
+    existing_dub_tracks = []
+    use_extra_input = False
+    if keep_existing_dubs:
+        video_tracks = get_video_audio_tracks(video_path)
+        existing_dub_tracks = [
+            (0, t) for t in video_tracks if t.get("is_ai_dub") and t.get("index") != src_idx
+        ]
+        if (
+            not existing_dub_tracks
+            and extra_dub_source_path
+            and os.path.isfile(extra_dub_source_path)
+            and os.path.abspath(extra_dub_source_path) != os.path.abspath(video_path)
+        ):
+            extra_tracks = get_video_audio_tracks(extra_dub_source_path)
+            existing_dub_tracks = [(2, t) for t in extra_tracks if t.get("is_ai_dub")]
+            use_extra_input = bool(existing_dub_tracks)
+
     cmd = [
         "ffmpeg", "-y",
         "-i", video_path,
         "-i", mixed_audio_track,
+    ]
+    if use_extra_input:
+        cmd.extend(["-i", extra_dub_source_path])
+
+    cmd.extend([
         "-map", "0:v:0",
         "-map", "1:a:0",
-        "-map", f"0:a:{src_idx}?",
+    ])
+    for input_idx, track in existing_dub_tracks:
+        cmd.extend(["-map", f"{input_idx}:a:{track['index']}"])
+    cmd.extend(["-map", f"0:a:{src_idx}?"])
+
+    cmd.extend([
         "-c:v", "copy",
         "-c:a:0", "aac", "-b:a:0", "320k",
         "-metadata:s:a:0", f"title={lang_title}",
         "-metadata:s:a:0", f"language={iso_code}",
         "-disposition:a:0", "default",
-        "-c:a:1", "copy",
-        "-metadata:s:a:1", "title=Original Audio",
-        "-disposition:a:1", "0",
-        output_video_path
-    ]
+    ])
+
+    out_audio_idx = 1
+    for _input_idx, track in existing_dub_tracks:
+        cmd.extend([
+            f"-c:a:{out_audio_idx}", "copy",
+            f"-disposition:a:{out_audio_idx}", "0",
+        ])
+        if track.get("title"):
+            cmd.extend([f"-metadata:s:a:{out_audio_idx}", f"title={track['title']}"])
+        if track.get("language"):
+            cmd.extend([f"-metadata:s:a:{out_audio_idx}", f"language={track['language']}"])
+        out_audio_idx += 1
+
+    cmd.extend([
+        f"-c:a:{out_audio_idx}", "copy",
+        f"-metadata:s:a:{out_audio_idx}", "title=Original Audio",
+        f"-disposition:a:{out_audio_idx}", "0",
+        output_video_path,
+    ])
     run_cmd(cmd)
 

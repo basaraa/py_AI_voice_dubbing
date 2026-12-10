@@ -482,9 +482,9 @@ def separate_sources(audio_path, output_dir, log_cb=print):
     vocals_path = os.path.join(output_dir, "vocals.wav")
     
     if os.path.exists(no_vocals_src):
-        shutil.copy2(no_vocals_src, bgm_path)
+        os.replace(no_vocals_src, bgm_path)
     if os.path.exists(vocals_src):
-        shutil.copy2(vocals_src, vocals_path)
+        os.replace(vocals_src, vocals_path)
         
     clear_vram()
     log_cb("[Separation] Done. Clean speech track and background audio (BGM & SFX) ready.")

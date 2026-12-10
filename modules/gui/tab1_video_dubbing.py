@@ -227,6 +227,13 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     ttk.Checkbutton(voice_settings, text="Recursive Scan", variable=recursive_scan_var,
                     command=lambda: refresh_video_list()).pack(side="left")
 
+    keep_existing_dubs_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(
+        voice_settings,
+        text="Add AI dubbing (keep existing)",
+        variable=keep_existing_dubs_var,
+    ).pack(side="left", padx=(12, 0))
+
     def update_engine_options():
         language = lang_combo.get()
         clone_labels = {"XTTS-v2": "xtts"}
@@ -1541,7 +1548,23 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 timestamp += 1
 
             src_audio_idx = dub_state["data"].get("source_audio_index", 0)
-            mix_and_export_video(v_path, mixed_master_wav, str(out_video), target_lang=tgt_lang, source_audio_index=src_audio_idx)
+            keep_dubs = bool(keep_existing_dubs_var.get())
+            prev_dub_path = None
+            if keep_dubs:
+                prev_filename = dub_state["data"].get("dub_export", {}).get("filename")
+                if prev_filename:
+                    candidate_prev = (output_root / prev_filename).resolve()
+                    if candidate_prev.is_relative_to(output_root) and candidate_prev.is_file():
+                        prev_dub_path = str(candidate_prev)
+            mix_and_export_video(
+                v_path,
+                mixed_master_wav,
+                str(out_video),
+                target_lang=tgt_lang,
+                source_audio_index=src_audio_idx,
+                keep_existing_dubs=keep_dubs,
+                extra_dub_source_path=prev_dub_path,
+            )
 
             prog_var.config(value=100)
             dub_state["data"]["steps_completed"]["final_export"] = True

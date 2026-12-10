@@ -6,7 +6,10 @@ from modules.audio_utils import convert_dubbing_reference, get_cached_tts_files
 from modules.config import DEVICE, sf, torch
 
 
-CHATTERBOX_CHECKPOINTS = {"cs": "t3_cs.safetensors", "ja": "t3_mtl23ls_v3.safetensors"}
+CHATTERBOX_CHECKPOINTS = {
+    "cs": "cs/Chatterbox-TTS-Czech/t3_cs.safetensors",
+    "ja": "t3_mtl23ls_v3.safetensors",
+}
 
 
 def load_chatterbox_model(target_lang, log_cb=print):
@@ -31,7 +34,7 @@ def load_chatterbox_model(target_lang, log_cb=print):
         filenames.append(checkpoint)
     assets = get_cached_tts_files("ResembleAI/chatterbox", filenames, log_cb)
     if target_lang == "cs":
-        assets.update(get_cached_tts_files("Thomcles/Chatterbox-TTS-Czech", (checkpoint,), log_cb))
+        assets.update(get_cached_tts_files("niobures/Chatterbox-TTS", (checkpoint,), log_cb))
     log_cb(f"[Chatterbox] Loading {checkpoint} on {DEVICE.upper()}...")
     voice_encoder = VoiceEncoder()
     voice_encoder.load_state_dict(torch.load(assets["ve.pt"], map_location="cpu", weights_only=True))
