@@ -56,9 +56,9 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
     ).pack(side="left", padx=15)
 
     clone_models = {
-        "XTTS-v2": "xtts",
         "Higgs TTS 3 (CS / JA)": "higgs",
         "Chatterbox (CS / JA)": "chatterbox",
+        "XTTS-v2": "xtts",
     }
     ttk.Label(tab2_mode_f, text="Clone Model").pack(side="left", padx=(15, 4))
     clone_combo = ttk.Combobox(tab2_mode_f, values=tuple(clone_models), width=25, state="readonly")

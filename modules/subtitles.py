@@ -238,7 +238,7 @@ def sync_subtitles_with_disk(old_subs, new_subs, speakers):
     return synced
 
 def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
-                              default_engine="supertonic", clone_engine="xtts"):
+                              default_engine="supertonic", clone_engine="higgs"):
     """
     Checks whether a video has already been successfully dubbed and exported,
     and ensures the .srt subtitle file has not been modified since the export.

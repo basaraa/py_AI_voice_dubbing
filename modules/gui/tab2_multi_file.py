@@ -22,7 +22,7 @@ from modules.config import (
     SCRIPT_DIR, SUPERTONIC_MALE_RANKED, SUPERTONIC_VOICE_CATALOG
 )
 from modules.audio_utils import (
-    get_narration_voice_catalog, sort_treeview, get_vram_status
+    get_narration_voice_catalog, sort_treeview, get_vram_status, record_voice_usage
 )
 from modules.subtitles import extract_clean_text_from_srt, split_text_into_sentences_list
 from modules.tts import DynamicDubbingEngine, play_any_voice_sample
@@ -98,7 +98,7 @@ def scan_target_files(directory, recursive=False):
 
 
 def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, status_lbl=None, vram_lbl=None,
-                           get_clone_model=lambda: "xtts"):
+                           get_clone_model=lambda: "higgs"):
     """
     Procedurally creates and configures the Multi-File Dubbing UI inside parent_frame.
     """
@@ -526,6 +526,9 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
         if state["active_file"] in sel:
             render_rows_tree()
 
+        record_voice_usage(chosen)
+        update_voices_dropdowns()
+        file_voice_combo.set(chosen)
         log_cb(f"[Multi-Dub] Applied file voice '{chosen}' to {len(sel)} file(s). (Row-level overrides preserved)")
 
     # --------------------------------------------------------------------------
@@ -565,6 +568,9 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
 
         overridden_sents = sum(1 for s in fdata["sentences"] if s.get("is_overridden"))
         files_tree.set(active, "overridden", f"{overridden_sents}" if overridden_sents > 0 else "-")
+        record_voice_usage(chosen)
+        update_voices_dropdowns()
+        row_voice_combo.set(chosen)
         log_cb(f"[Multi-Dub] Assigned row voice '{chosen}' to {len(sel_rows)} sentence(s) in {fdata['relpath']}.")
 
     def reset_selected_rows():

@@ -23,7 +23,7 @@ from modules.config import (
     SCRIPT_DIR, VOICES_DIR, SAMPLE_RATE
 )
 from modules.audio_utils import (
-    run_cmd, get_narration_voice_catalog, sort_treeview
+    run_cmd, get_narration_voice_catalog, sort_treeview, record_voice_usage
 )
 from modules.subtitles import extract_clean_text_from_srt, split_text_into_sentences_list
 from modules.tts import play_any_voice_sample
@@ -31,7 +31,7 @@ from modules.narration_core import synthesize_narration_to_mp3
 
 
 def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_voice_added=None,
-                            get_clone_model=lambda: "xtts"):
+                            get_clone_model=lambda: "higgs"):
     """
     Procedurally creates the Single Text Narration UI inside parent_frame.
     """
@@ -98,7 +98,15 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
         "<<ComboboxSelected>>",
         lambda e: [update_narr_voices_dropdown(), parse_and_update_tab2_phrases(force_default=False)]
     )
-    voice_combo.bind("<<ComboboxSelected>>", lambda e: parse_and_update_tab2_phrases())
+    def _on_main_voice_selected(event=None):
+        chosen = voice_combo.get()
+        if chosen:
+            record_voice_usage(chosen)
+            update_narr_voices_dropdown()
+            voice_combo.set(chosen)
+        parse_and_update_tab2_phrases()
+
+    voice_combo.bind("<<ComboboxSelected>>", _on_main_voice_selected)
 
     btn_voice_row = ttk.Frame(narr_top)
     btn_voice_row.pack(fill="x", pady=(4, 2))
@@ -275,6 +283,9 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
                 phrase_dict[str(item_id)]["voice_override"] = True
             phrase_tree.set(item_id, "voice", chosen)
 
+        record_voice_usage(chosen)
+        update_narr_voices_dropdown()
+        phrase_voice_combo.set(chosen)
         log_cb(f"[Narration] Voice '{chosen}' assigned to {len(sel)} sentences.")
 
     def reset_all_phrases_to_default():

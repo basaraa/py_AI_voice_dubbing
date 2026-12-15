@@ -32,6 +32,8 @@ from modules.audio_utils import (
     run_cmd, clear_vram, format_timestamp_srt, scan_voices_directory,
     get_all_available_voices, resolve_voice_for_subtitle, sort_treeview,
     extract_audio_from_video, separate_sources,
+    extract_center_channel_for_diarization, enhance_speech_deepfilternet,
+    record_voice_usage,
     get_or_create_reference_transcription, get_audio_duration,
     get_video_audio_tracks, pick_best_source_audio_track, validate_dubbing_reference
 )
@@ -57,10 +59,10 @@ from modules.tts import DynamicDubbingEngine, play_any_voice_sample, validate_tt
 
 DEFAULT_DUBBING_ENGINES = {"Supertonic (Local)": "supertonic", "Edge-TTS (Online)": "edge"}
 CLONE_ENGINES = {
-    "XTTS-v2": "xtts",
     "Higgs TTS 3": "higgs",
     "Chatterbox V3": "chatterbox",
     "Chatterbox Czech (Community)": "chatterbox",
+    "XTTS-v2": "xtts",
 }
 
 
@@ -219,7 +221,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     voice_settings = ttk.Frame(top_frame)
     voice_settings.grid(row=6, column=1, columnspan=2, sticky="w", pady=3)
     ttk.Label(voice_settings, text="Clone Model").pack(side="left")
-    clone_var = tk.StringVar(value="XTTS-v2")
+    clone_var = tk.StringVar(value="Higgs TTS 3")
     clone_combo = ttk.Combobox(voice_settings, textvariable=clone_var, width=36, state="readonly")
     clone_combo.pack(side="left", padx=(4, 12))
 
@@ -234,12 +236,20 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         variable=keep_existing_dubs_var,
     ).pack(side="left", padx=(12, 0))
 
+    deepfilter_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(
+        voice_settings,
+        text="Clean Speech (DeepFilterNet3)",
+        variable=deepfilter_var,
+    ).pack(side="left", padx=(12, 0))
+
     def update_engine_options():
         language = lang_combo.get()
-        clone_labels = {"XTTS-v2": "xtts"}
+        clone_labels = {}
         if language in ("cs", "ja"):
             chatterbox_label = "Chatterbox V3" if language == "ja" else "Chatterbox Czech (Community)"
             clone_labels.update({"Higgs TTS 3": "higgs", chatterbox_label: "chatterbox"})
+        clone_labels["XTTS-v2"] = "xtts"
         old_engine = engine_var.get()
         old_clone = clone_var.get()
         if language == "cs":
@@ -253,7 +263,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         default_labels.extend(label for label, key in clone_labels.items() if key != "xtts")
         engine_combo["values"] = default_labels
         engine_var.set(old_engine if old_engine in default_labels else "Supertonic (Local)")
-        clone_var.set(old_clone if old_clone in clone_labels else "XTTS-v2")
+        default_clone = "Higgs TTS 3" if "Higgs TTS 3" in clone_labels else "XTTS-v2"
+        clone_var.set(old_clone if old_clone in clone_labels else default_clone)
 
     def selected_engines():
         default = engine_var.get()
@@ -566,6 +577,10 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     sub["assigned_voice"] = assigned_label
                     sub["voice_override"] = True
 
+        record_voice_usage(chosen)
+        update_spk_voices_dropdown()
+        update_tab1_voices_dropdown()
+        spk_voice_combo.set(chosen)
         save_project(dub_state["data"], dub_state["proj_file"])
         refresh_speaker_table()
         refresh_subtitle_table()
@@ -744,7 +759,14 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             return
         meta = load_speaker_profiles_meta()
         fname = meta.get(pname, {}).get("file", f"{pname}.wav")
-        for candidate in (fname, f"{pname}.npy"):
+        candidates = [fname, f"{pname}.npy"]
+        try:
+            for entry in os.listdir(SPEAKER_PROFILES_DIR):
+                if entry.startswith(f"{pname}.") and entry.endswith(".npy"):
+                    candidates.append(entry)
+        except Exception:
+            pass
+        for candidate in candidates:
             try:
                 p = _safe_profile_path(candidate)
                 if os.path.exists(p):
@@ -770,7 +792,11 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         if not segments:
             messagebox.showinfo("Profiles", "Load or analyze a video/subtitle project first.")
             return
-        speech_audio = dub_state["data"].get("vocals_audio") or dub_state["data"].get("extracted_audio")
+        speech_audio = (
+            dub_state["data"].get("diarization_audio")
+            or dub_state["data"].get("vocals_audio")
+            or dub_state["data"].get("extracted_audio")
+        )
         if not speech_audio or not os.path.exists(speech_audio):
             messagebox.showwarning("Profiles", "Audio track not found yet. Please run 'Analyze & Detect Characters' first.")
             return
@@ -778,16 +804,21 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         thresh = get_selected_profile_threshold()
         max_spks = int(max_spk_spin.get())
         cur_prof = pitch_profile_var.get()
+        use_df = bool(deepfilter_var.get())
+        enhanced_wav = os.path.join(dub_state["folders"]["audio"], "diarization_enhanced.wav")
 
         def worker():
             try:
+                diar_audio = speech_audio
+                if use_df:
+                    diar_audio = enhance_speech_deepfilternet(diar_audio, enhanced_wav, log_cb=log)
                 log(f"[Profiles] Re-applying active voice profiles (threshold={thresh:.2f})...")
                 segs_copy = [dict(s) for s in segments]
                 new_segs, new_spks = diarize_segments_direct(
-                    speech_audio, segs_copy, max_speakers=max_spks,
+                    diar_audio, segs_copy, max_speakers=max_spks,
                     log_cb=log, profile=cur_prof, similarity_threshold=thresh
                 )
-                generate_speaker_previews(speech_audio, new_spks, dub_state["folders"]["speakers"])
+                generate_speaker_previews(diar_audio, new_spks, dub_state["folders"]["speakers"])
                 for seg in new_segs:
                     spk = seg.get("speaker", "Speaker_01")
                     spk_data = new_spks.get(spk, {})
@@ -865,6 +896,10 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 sub_dict[row_id_val]["voice_override"] = True
             sub_tree.set(item_id, "voice", chosen)
 
+        record_voice_usage(chosen)
+        update_tab1_voices_dropdown()
+        update_spk_voices_dropdown()
+        sub_voice_combo.set(chosen)
         save_project(dub_state["data"], dub_state["proj_file"])
         log(f"[Subtitles] Voice '{chosen}' assigned to {len(sel)} subtitle lines.")
 
@@ -886,6 +921,11 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             return
         if not chosen_voice:
             chosen_voice = selected_segs[0].get("assigned_voice") or "⚡ Supertonic [M1]"
+        else:
+            record_voice_usage(chosen_voice)
+            update_tab1_voices_dropdown()
+            update_spk_voices_dropdown()
+            sub_voice_combo.set(chosen_voice)
 
         v_path = dub_state["data"].get("video_path") or video_entry.get().strip()
         speech_audio = dub_state["data"].get("vocals_audio") or dub_state["data"].get("extracted_audio")
@@ -1169,6 +1209,13 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                                 os.remove(sp)
                             except Exception:
                                 pass
+                    for aux_f in ("diarization_center.wav", "diarization_enhanced.wav"):
+                        ap = os.path.join(dub_state["folders"]["audio"], aux_f)
+                        if os.path.exists(ap):
+                            try:
+                                os.remove(ap)
+                            except Exception:
+                                pass
             dub_state["data"]["extracted_audio_stream_index"] = src_audio_idx
             dub_state["data"]["extracted_audio"] = extracted_audio
 
@@ -1188,6 +1235,20 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 speech_audio = vocals_path
                 dub_state["data"]["vocals_audio"] = vocals_path
                 dub_state["data"]["bgm_audio"] = bgm_path
+
+            center_wav = os.path.join(dub_state["folders"]["audio"], "diarization_center.wav")
+            if not os.path.exists(center_wav):
+                extracted_center = extract_center_channel_for_diarization(
+                    v_path, center_wav, audio_stream_index=src_audio_idx, log_cb=log
+                )
+            else:
+                extracted_center = center_wav
+
+            diarization_audio = extracted_center if extracted_center and os.path.exists(extracted_center) else speech_audio
+            if deepfilter_var.get():
+                enhanced_wav = os.path.join(dub_state["folders"]["audio"], "diarization_enhanced.wav")
+                diarization_audio = enhance_speech_deepfilternet(diarization_audio, enhanced_wav, log_cb=log)
+            dub_state["data"]["diarization_audio"] = diarization_audio
 
             if dub_state["cancel_requested"]:
                 return False
@@ -1281,7 +1342,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 cur_prof = pitch_profile_var.get()
                 prof_thresh = get_selected_profile_threshold()
                 segments, speakers = diarize_segments_direct(
-                    speech_audio, segments, max_speakers=max_spks,
+                    diarization_audio, segments, max_speakers=max_spks,
                     log_cb=log, profile=cur_prof, similarity_threshold=prof_thresh
                 )
                 prog_var.config(value=80)
@@ -1290,7 +1351,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     return False
 
                 log("[Preview] Preparing clean voice samples...")
-                generate_speaker_previews(speech_audio, speakers, dub_state["folders"]["speakers"])
+                generate_speaker_previews(diarization_audio, speakers, dub_state["folders"]["speakers"])
 
                 # Assign each subtitle line its character's default voice (Supertonic or Voice Profile)
                 for seg in segments:

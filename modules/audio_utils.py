@@ -224,7 +224,52 @@ def get_or_create_reference_transcription(voice_audio_path, log_cb=print):
         log_cb(f"[Warning] Whisper transcription error for {voice_audio_path}: {e}")
         return ""
 
-def get_all_available_voices(target_lang="cs"):
+def load_voice_usage_counts(usage_file=None):
+    """Loads persistent voice selection counts from voice_usage.json."""
+    target_file = usage_file or VOICE_USAGE_FILE
+    if not target_file or not os.path.exists(target_file):
+        return {}
+    try:
+        with open(target_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): int(v) for k, v in data.items() if isinstance(v, (int, float)) and int(v) > 0}
+    except Exception:
+        return {}
+
+
+def record_voice_usage(voice_label, usage_file=None):
+    """Increments and persists usage count for the given voice label."""
+    label = (voice_label or "").strip()
+    if not label:
+        return
+    target_file = usage_file or VOICE_USAGE_FILE
+    counts = load_voice_usage_counts(target_file)
+    counts[label] = int(counts.get(label, 0)) + 1
+    try:
+        parent = os.path.dirname(os.path.abspath(target_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(target_file, "w", encoding="utf-8") as f:
+            json.dump(counts, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def sort_voice_catalog_by_usage(catalog, usage_counts=None):
+    """Sorts voice labels by descending usage count, then alphabetically by clean name."""
+    counts = usage_counts if usage_counts is not None else load_voice_usage_counts()
+    return sorted(
+        list(catalog),
+        key=lambda label: (
+            -int(counts.get(label, 0)),
+            re.sub(r'^[^\w]+', '', str(label)).strip().lower(),
+        ),
+    )
+
+
+def get_all_available_voices(target_lang="cs", sort_by_usage=True, usage_file=None):
     """
     Returns (catalog_list, voice_map) for voice selection dropdowns:
     - ⚡ [Supertonic] M1...M5, F1...F5 (local ONNX neural voices)
@@ -260,21 +305,26 @@ def get_all_available_voices(target_lang="cs"):
         catalog.append(disp)
         v_map[disp] = {"type": "clone", "path": vpath, "voice_id": vname, "label": disp}
 
+    if sort_by_usage:
+        catalog = sort_voice_catalog_by_usage(catalog, load_voice_usage_counts(usage_file))
+
     return catalog, v_map
 
-def get_narration_voice_catalog(target_lang):
+def get_narration_voice_catalog(target_lang, sort_by_usage=True, usage_file=None):
     """Include voices synthesized directly by the local models in Tab 2."""
-    catalog, voice_map = get_all_available_voices(target_lang)
+    catalog, voice_map = get_all_available_voices(target_lang, sort_by_usage=False)
     if target_lang in ("cs", "ja"):
         chatterbox_label = "Chatterbox V3" if target_lang == "ja" else "Chatterbox Czech (Community)"
         catalog[1:1] = ("Higgs TTS 3", chatterbox_label)
         for label, engine in (("Higgs TTS 3", "higgs"), (chatterbox_label, "chatterbox")):
             voice_map[label] = {"type": engine, "label": label}
+    if sort_by_usage:
+        catalog = sort_voice_catalog_by_usage(catalog, load_voice_usage_counts(usage_file))
     return catalog, voice_map
 
 
 def resolve_voice_for_subtitle(assigned_voice_str, spk, state, lang_code="cs",
-                               default_engine="supertonic", clone_engine="xtts",
+                               default_engine="supertonic", clone_engine="higgs",
                                voice_override=False, voices=None):
     """
     Evaluates the assigned voice string for a subtitle line or falls back to the character's default voice.
@@ -431,6 +481,8 @@ def get_video_audio_tracks(video_path):
                 "codec": codec,
                 "language": lang,
                 "title": title,
+                "channels": int(stream.get("channels", 0) or 0),
+                "channel_layout": str(stream.get("channel_layout", "") or "").strip(),
                 "is_ai_dub": is_ai_dub
             })
     except Exception:
@@ -455,6 +507,130 @@ def extract_audio_from_video(video_path, output_audio_path, audio_stream_index=N
     cmd.extend(["-vn", "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", output_audio_path])
     run_cmd(cmd)
     return output_audio_path
+
+
+def extract_center_channel_for_diarization(video_path, output_audio_path, audio_stream_index=None, log_cb=print):
+    """
+    Extracts the Center (FC) channel as mono PCM when the source audio track is 5.1/7.1 surround.
+    Returns output_audio_path if a non-silent surround center channel was extracted, else None.
+    """
+    if not video_path or not os.path.exists(video_path):
+        return None
+    tracks = get_video_audio_tracks(video_path)
+    if not tracks:
+        return None
+    if audio_stream_index is None:
+        audio_stream_index = pick_best_source_audio_track(tracks)
+
+    target_track = next((t for t in tracks if t["index"] == int(audio_stream_index)), None)
+    if target_track is None:
+        return None
+
+    channels = int(target_track.get("channels", 0) or 0)
+    layout = str(target_track.get("channel_layout", "") or "").lower()
+    if channels < 6 and "5.1" not in layout and "7.1" not in layout:
+        return None
+
+    cmd = [
+        "ffmpeg", "-y", "-i", video_path,
+        "-map", f"0:a:{int(audio_stream_index)}",
+        "-vn", "-af", "pan=mono|c0=FC",
+        "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE),
+        output_audio_path,
+    ]
+    try:
+        run_cmd(cmd)
+        data, _ = sf.read(output_audio_path)
+        if len(data.shape) > 1:
+            data = np.mean(data, axis=1)
+        rms = float(np.sqrt(np.mean(np.square(data.astype(np.float32))))) if len(data) > 0 else 0.0
+        if rms <= 1e-4:
+            if os.path.exists(output_audio_path):
+                os.remove(output_audio_path)
+            return None
+        log_cb(f"[Audio] Surround audio detected ({channels}ch, {layout or 'surround'}). Extracted Center (FC) channel for diarization.")
+        return output_audio_path
+    except Exception as e:
+        log_cb(f"[Audio] Center channel extraction skipped: {e}")
+        if os.path.exists(output_audio_path):
+            try:
+                os.remove(output_audio_path)
+            except Exception:
+                pass
+        return None
+
+
+def enhance_speech_deepfilternet(input_wav, output_wav, log_cb=print):
+    """
+    Optionally denoises speech for diarization using DeepFilterNet3 in 60s chunks.
+    Falls back gracefully to input_wav if DeepFilterNet3 is unavailable or fails.
+    """
+    if not input_wav or not os.path.exists(input_wav):
+        return input_wav
+
+    model = None
+    df_state = None
+    try:
+        try:
+            from df.enhance import enhance, init_df
+        except ImportError:
+            log_cb("[DeepFilterNet3] Installing deepfilternet...")
+            subprocess.check_call(
+                [
+                    sys.executable, "-m", "pip", "--disable-pip-version-check",
+                    "install", "--retries", "1", "--timeout", "20", "--no-deps", "deepfilternet",
+                ],
+                shell=False,
+            )
+            from df.enhance import enhance, init_df
+
+        import scipy.signal
+
+        log_cb("[DeepFilterNet3] Loading DeepFilterNet3 speech enhancement model...")
+        model, df_state, _ = init_df()
+        target_sr = int(df_state.sr())
+
+        audio_data, sr = sf.read(input_wav)
+        if len(audio_data.shape) > 1:
+            audio_data = np.mean(audio_data, axis=1)
+        audio_data = audio_data.astype(np.float32)
+
+        if int(sr) != target_sr:
+            g = math.gcd(target_sr, int(sr))
+            audio_data = scipy.signal.resample_poly(audio_data, target_sr // g, int(sr) // g).astype(np.float32)
+
+        chunk_samples = int(target_sr * 60)
+        enhanced_chunks = []
+        for start in range(0, len(audio_data), chunk_samples):
+            chunk = audio_data[start:start + chunk_samples]
+            if len(chunk) == 0:
+                continue
+            chunk_tensor = torch.from_numpy(chunk).unsqueeze(0)
+            with torch.no_grad():
+                out_tensor = enhance(model, df_state, chunk_tensor)
+            enhanced_chunks.append(out_tensor.squeeze(0).cpu().numpy().astype(np.float32))
+            del chunk_tensor, out_tensor
+
+        if not enhanced_chunks:
+            return input_wav
+
+        enhanced = np.concatenate(enhanced_chunks).astype(np.float32)
+        if int(sr) != target_sr:
+            g = math.gcd(int(sr), target_sr)
+            enhanced = scipy.signal.resample_poly(enhanced, int(sr) // g, target_sr // g).astype(np.float32)
+
+        sf.write(output_wav, enhanced, int(sr))
+        log_cb("[DeepFilterNet3] Speech enhancement complete for diarization.")
+        return output_wav
+    except Exception as e:
+        log_cb(f"[DeepFilterNet3] Skipping enhancement ({e}). Using original speech track.")
+        return input_wav
+    finally:
+        if model is not None:
+            del model
+        if df_state is not None:
+            del df_state
+        clear_vram()
 
 def separate_sources(audio_path, output_dir, log_cb=print):
     """

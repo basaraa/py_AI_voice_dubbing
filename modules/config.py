@@ -126,6 +126,7 @@ SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VOICES_DIR = os.path.join(SCRIPT_DIR, "voices")
 SPEAKER_PROFILES_DIR = os.path.join(SCRIPT_DIR, "speaker_profiles")
 PROFILES_META_FILE = os.path.join(SPEAKER_PROFILES_DIR, "profiles.json")
+VOICE_USAGE_FILE = os.path.join(SPEAKER_PROFILES_DIR, "voice_usage.json")
 for _d in (VOICES_DIR, SPEAKER_PROFILES_DIR):
     try:
         os.makedirs(_d, exist_ok=True)

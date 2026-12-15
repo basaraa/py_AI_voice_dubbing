@@ -136,7 +136,7 @@ class DynamicDubbingEngine:
 # UKÁŽKA A PREHRÁVANIE SAMPLOV HLASOV
 # ==============================================================================
 
-def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print, voice_info=None, clone_model="xtts"):
+def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print, voice_info=None, clone_model="higgs"):
     """
     Auditions any selected voice (Supertonic, Edge-TTS, or Custom Clone).
     Uses localized sample sentences and disk caching for instant 0ms playback.

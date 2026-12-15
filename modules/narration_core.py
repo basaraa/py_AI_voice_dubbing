@@ -35,7 +35,7 @@ def synthesize_narration_to_mp3(
     progress_cb=None,
     cancel_check=None,
     log_prefix="[Narration]",
-    clone_model="xtts",
+    clone_model="higgs",
 ):
     """
     Synthesizes a list of sentence items into a single normalized 160 kbps MP3 file.
