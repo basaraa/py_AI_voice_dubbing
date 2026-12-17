@@ -90,6 +90,8 @@ def analyze(audio_path, segments, preview_dir, log_cb, **options):
 
 def dispatch(job, args, state, log, progress=None):
     if job == "analyze":
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
         from modules.diarization import diarize_segments_direct, generate_speaker_previews
         lines, speakers = diarize_segments_direct(args["audio_path"], args["segments"],
                                                   log_cb=log, **args["options"])

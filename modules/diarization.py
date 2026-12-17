@@ -88,9 +88,9 @@ class OfflineSpeakerEncoder:
 
 def _safe_profile_path(filename):
     """Resolves a filename strictly inside SPEAKER_PROFILES_DIR (path traversal guard)."""
-    base_dir = os.path.abspath(SPEAKER_PROFILES_DIR)
-    target = os.path.abspath(os.path.join(base_dir, os.path.basename(filename)))
-    if not (target == base_dir or target.startswith(base_dir + os.sep)):
+    base_dir = os.path.realpath(SPEAKER_PROFILES_DIR)
+    target = os.path.realpath(os.path.join(base_dir, os.path.basename(filename)))
+    if os.path.dirname(target) != base_dir:
         raise ValueError(f"Unsafe profile path: {filename}")
     return target
 
@@ -176,9 +176,9 @@ def get_or_compute_profile_embedding(profile_name, wav_path, encoder=None, log_c
     if os.path.exists(npy_path) and os.path.exists(wav_path):
         try:
             if os.path.getmtime(npy_path) >= os.path.getmtime(wav_path):
-                emb = np.load(npy_path)
+                emb = np.load(npy_path, allow_pickle=False).ravel()
                 norm = np.linalg.norm(emb)
-                if norm > 1e-8:
+                if np.isfinite(norm) and norm > 1e-8:
                     return (emb / norm).astype(np.float32)
         except Exception:
             pass
@@ -197,7 +197,9 @@ def get_or_compute_profile_embedding(profile_name, wav_path, encoder=None, log_c
         chunk = data[start:start + chunk_len]
         if len(chunk) < int(sr * 0.5) and len(embs) > 0:
             continue
-        embs.append(encoder.embed_utterance(chunk, sr=sr))
+        emb = np.asarray(encoder.embed_utterance(chunk, sr=sr)).ravel()
+        if np.isfinite(emb).all() and np.linalg.norm(emb) > 1e-8:
+            embs.append(unit(emb))
 
     if not embs:
         return None
@@ -209,11 +211,13 @@ def get_or_compute_profile_embedding(profile_name, wav_path, encoder=None, log_c
         log_cb(f"[Profiles] Could not cache embedding for '{profile_name}': {e}")
     return avg_emb
 
-def load_active_speaker_profiles(encoder, log_cb=print):
+def load_active_speaker_profiles(encoder, log_cb=print, profile_names=None):
     """Returns list of active profile dicts: [{'name', 'voice', 'embedding'}]."""
     meta = load_speaker_profiles_meta()
     active = []
     for pname, info in sorted(meta.items()):
+        if profile_names is not None and pname not in profile_names:
+            continue
         if not info.get("enabled", True):
             continue
         fname = info.get("file", f"{pname}.wav")
@@ -223,13 +227,20 @@ def load_active_speaker_profiles(encoder, log_cb=print):
             continue
         if not os.path.exists(fpath):
             continue
-        emb = get_or_compute_profile_embedding(pname, fpath, encoder=encoder, log_cb=log_cb)
+        try:
+            emb = get_or_compute_profile_embedding(pname, fpath, encoder=encoder, log_cb=log_cb)
+        except Exception as exc:
+            log_cb(f"[Profiles] Cannot encode '{pname}' ({exc}). Skipping this profile.")
+            continue
         if emb is not None:
             active.append({
                 "name": pname,
                 "voice": info.get("voice", "⚡ Supertonic [M1]"),
                 "embedding": emb
             })
+    requested = len(profile_names) if profile_names is not None else sum(
+        bool(info.get("enabled", True)) for info in meta.values())
+    log_cb(f"[Profiles] Loaded {len(active)} of {requested} requested profiles.")
     return active
 
 def _extract_short_voice_tag(voice_str):
@@ -570,35 +581,34 @@ def assign_supertonic_voices_to_speakers(speakers, profile="asia"):
     male_speakers.sort(key=lambda x: x[2], reverse=True)
     female_speakers.sort(key=lambda x: x[2], reverse=True)
 
-    # Assign Male voices M5, M2, M4, M3, M1 by duration
-    for rank, (spk_id, spk_info, dur) in enumerate(male_speakers):
-        v_idx = rank % len(SUPERTONIC_MALE_RANKED)
-        chosen = SUPERTONIC_MALE_RANKED[v_idx]
-        spk_info["supertonic_voice"] = chosen
-        spk_info["assigned_voice"] = f"⚡ Supertonic [{chosen}]"
-        for seg in spk_info.get("segments", []):
-            seg["assigned_voice"] = f"⚡ Supertonic [{chosen}]"
-
-    # Assign Female voices F4, F3, F2, F5, F1 by duration
-    for rank, (spk_id, spk_info, dur) in enumerate(female_speakers):
-        v_idx = rank % len(SUPERTONIC_FEMALE_RANKED)
-        chosen = SUPERTONIC_FEMALE_RANKED[v_idx]
-        spk_info["supertonic_voice"] = chosen
-        spk_info["assigned_voice"] = f"⚡ Supertonic [{chosen}]"
-        for seg in spk_info.get("segments", []):
-            seg["assigned_voice"] = f"⚡ Supertonic [{chosen}]"
+    # Use unclaimed voices before reusing one already assigned to a profile.
+    reserved = {info.get("supertonic_voice") for info in speakers.values() if info.get("is_profile")}
+    for group, catalog in ((male_speakers, SUPERTONIC_MALE_RANKED),
+                           (female_speakers, SUPERTONIC_FEMALE_RANKED)):
+        choices = sorted(catalog, key=lambda voice: voice in reserved)
+        for rank, (_, info, _) in enumerate(group):
+            chosen = choices[rank % len(choices)]
+            info["supertonic_voice"] = chosen
+            info["assigned_voice"] = f"⚡ Supertonic [{chosen}]"
+            for seg in info.get("segments", []):
+                if not seg.get("voice_override"):
+                    seg["assigned_voice"] = info["assigned_voice"]
 
 
-def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, profile="asia", similarity_threshold=0.50, active_profiles=None):
+def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, profile="asia",
+                            similarity_threshold=0.50, active_profiles=None, profile_names=None):
     """Identify characters from solo dialogue, keeping original subtitle times and text."""
-    limit = max(1, int(max_speakers))
-    log_cb(f"[Diarization] Analyzing subtitle dialogue for up to {limit} automatic voices.")
+    limit = None if max_speakers is None else max(1, int(max_speakers))
+    mode = "dynamic character count" if limit is None else f"up to {limit} automatic voices"
+    log_cb(f"[Diarization] Analyzing subtitle dialogue with {mode}.")
     for seg in segments:
         seg.update(speaker=None, f0=140.0, seg_gender=None, seg_female_prob=.5,
                    voice_reference=False, speech_ratio=0., speech_seconds=0.,
                    verified_words=0, word_confidence=0., speaker_uncertain=False,
                    detected_identity=None)
         seg.pop("assigned_voice", None)
+        seg.pop("shared_voice", None)
+        seg.pop("voice_override", None)
     if not segments:
         return segments, {}
 
@@ -611,16 +621,21 @@ def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, 
     usable = []
     if samples:
         encoder = OfflineSpeakerEncoder(log_cb=log_cb)
-        if active_profiles is None and encoder.backend != "fallback":
-            active_profiles = load_active_speaker_profiles(encoder, log_cb=log_cb)
+        use_spectrum = encoder.backend == "resemblyzer"
+        if use_spectrum:
+            from modules.speaker_identification import center_resemblyzer, spectral_envelope
+        if encoder.backend == "fallback":
+            raise RuntimeError("Character detection requires a local speaker encoder. No encoder is available.")
+        if active_profiles is None:
+            active_profiles = load_active_speaker_profiles(encoder, log_cb=log_cb, profile_names=profile_names)
+        elif active_profiles is not None and profile_names is not None:
+            active_profiles = [p for p in active_profiles if p["name"] in profile_names]
         failures = 0
         for sample, (gender, probability) in zip(samples, genders):
             clip = sample.pop("clip")
             line = segments[sample["index"]]
             pitch = float(estimate_pitch_f0(clip, sr=16000))
             line.update(f0=pitch, seg_gender=gender, seg_female_prob=float(probability))
-            if encoder.backend == "fallback":
-                continue
             try:
                 vector = np.asarray(encoder.embed_utterance(clip, sr=16000)).ravel()
                 if not np.isfinite(vector).all() or np.linalg.norm(vector) < 1e-8:
@@ -630,17 +645,31 @@ def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, 
                 if failures == 1:
                     log_cb(f"[Diarization] Cannot encode dialogue ({exc}).")
                 continue
-            sample.update(vector=unit(vector), female=float(probability))
+            sample.update(vector=unit(vector), female=float(probability), pitch=pitch)
+            if use_spectrum:
+                sample["spectrum"] = spectral_envelope(clip)
             usable.append(sample)
         if failures:
             log_cb(f"[Diarization] Failed to encode {failures} dialogue samples.")
+        if use_spectrum:
+            usable, active_profiles = center_resemblyzer(usable, active_profiles or [])
         del encoder
         clear_vram()
+        if not usable:
+            raise RuntimeError("No dialogue could be encoded for character detection.")
     matched_profile_map = identify(usable, segments, limit, active_profiles or [],
                                    similarity_threshold, log_cb)
 
-    # Lines without speech evidence never train a profile or create another voice.
-    known = sorted((float(s["start"]), i) for i, s in enumerate(segments) if s["speaker"])
+    # Fixed mode retains its nearest-character fallback for unvoiced cues.
+    known = sorted((float(s["start"]), i) for i, s in enumerate(segments)
+                   if limit is not None and s["speaker"] and s["speaker"] not in matched_profile_map)
+    fallback = "Speaker_01"
+    if limit is not None and not known:
+        reserved = {p["name"].casefold() for p in active_profiles or []}
+        number = 1
+        while fallback.casefold() in reserved:
+            number += 1
+            fallback = f"Speaker_{number:02d}"
     for seg in segments:
         if seg["speaker"] is None:
             pos = bisect_left(known, (float(seg["start"]), -1))
@@ -649,8 +678,11 @@ def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, 
                 _, index = min(nearby, key=lambda x: abs(x[0] - float(seg["start"])))
                 seg["speaker"] = segments[index]["speaker"]
             else:
-                seg["speaker"] = "Speaker_01"
+                seg["speaker"] = fallback
             seg["speaker_uncertain"] = True
+
+    uncertain = sum(s["speaker_uncertain"] for s in segments)
+    log_cb(f"[Dialogue] {uncertain} of {len(segments)} lines marked for review in the subtitle table.")
 
     speakers = build_speakers_dict(segments)
     voices_dict = scan_voices_directory()
@@ -664,9 +696,10 @@ def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, 
             m_st = re.search(r'\b([MF][1-5])\b', v_str)
             if m_st:
                 spk_info["supertonic_voice"] = m_st.group(1)
-            if "klon" in v_str.lower() or "clone" in v_str.lower():
+            clone_label = re.search(r"\[(?:clone|klon)\]\s*(.+)", v_str, re.IGNORECASE)
+            if clone_label:
                 for vname, vpath in voices_dict.items():
-                    if vname.lower() in v_str.lower():
+                    if vname.casefold() == clone_label.group(1).strip().casefold():
                         spk_info["custom_voice_path"] = vpath
                         break
             for seg in spk_info.get("segments", []):
@@ -767,7 +800,9 @@ def generate_speaker_previews(audio_path, speakers, output_dir):
             return trim_audio_silence(audio.mean(axis=1), sr)
 
         for spk_id, info in speakers.items():
-            ordered = sorted(info["segments"], key=lambda s: s["end"] - s["start"], reverse=True)
+            references = [s for s in info["segments"] if s.get("voice_reference")]
+            candidates = references or [s for s in info["segments"] if not s.get("shared_voice")]
+            ordered = sorted(candidates, key=lambda s: s["end"] - s["start"], reverse=True)
             best = None
             for seg in ordered:
                 if 2.0 <= seg["end"] - seg["start"] <= 8.0:
@@ -835,11 +870,10 @@ def merge_continuous_subtitles(subtitles, max_gap=0.40, speakers=None):
         resolved_voice = curr.get("synthesis_voice")
         same_voice = (resolved_voice or curr_v) == nxt.get("synthesis_voice", nxt_v)
         same_speaker = (curr.get("speaker") == nxt.get("speaker"))
-        if resolved_voice == ("edge", None, None):
-            same_voice = same_voice and same_speaker
-
-        # Merge if they share the same voice (or same speaker with non-conflicting voice) and gap is small
-        if (same_voice or (same_speaker and not curr_v)) and gap <= max_gap and gap >= -0.05:
+        same_identity = curr.get("detected_identity") == nxt.get("detected_identity")
+        # A finite synthesis catalog can give distinct characters the same voice.
+        unresolved = any(s.get("speaker_uncertain") and not s.get("detected_identity") for s in (curr, nxt))
+        if same_speaker and same_identity and same_voice and not unresolved and -.05 <= gap <= max_gap:
             curr["end"] = max(curr["end"], nxt["end"])
             curr["text"] = f"{curr['text'].strip()} {nxt['text'].strip()}"
             curr["assigned_voice"] = curr_v

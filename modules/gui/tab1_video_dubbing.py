@@ -48,7 +48,7 @@ from modules.subtitles import (
     parse_srt_file, split_text_into_sentences_list, create_project_structure,
     load_or_init_project, save_project, sync_subtitles_with_disk,
     export_working_file, extract_clean_text_from_srt,
-    import_working_file, is_batch_video_up_to_date
+    import_working_file, is_batch_video_up_to_date, matches_diarization_settings
 )
 from modules.mixer import (
     apply_studio_vocal_clarity, fit_audio_strictly_to_slot,
@@ -239,8 +239,14 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     deepfilter_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(
         voice_settings,
-        text="Clean Speech (DeepFilterNet3)",
+        text="Clean Speech",
         variable=deepfilter_var,
+    ).pack(side="left", padx=(12, 0))
+
+    dynamic_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(
+        voice_settings, text="Dynamic Characters", variable=dynamic_var,
+        command=lambda: max_spk_spin.configure(state="disabled" if dynamic_var.get() else "normal"),
     ).pack(side="left", padx=(12, 0))
 
     def update_engine_options():
@@ -696,13 +702,13 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     ttk.Button(tbl_btn_frame, text="🔗 Merge Characters (Ctrl/Shift)", command=merge_selected_speakers).pack(side="left", padx=3)
 
     # Compact Known Voice Profiles bar (Auto-Detect across videos)
-    prof_frame = ttk.LabelFrame(tab_dubbing, text=" Known Voice Profiles (Auto-Detect) ", padding=4)
+    prof_frame = ttk.LabelFrame(tab_dubbing, padding=4)
     prof_frame.pack(fill="x", padx=10, pady=2)
 
     prof_left = ttk.Frame(prof_frame)
     prof_left.pack(side="left", fill="both", expand=True)
 
-    prof_tree = ttk.Treeview(prof_left, columns=("active", "name", "voice"), show="headings", height=2, selectmode="browse")
+    prof_tree = ttk.Treeview(prof_left, columns=("active", "name", "voice"), show="headings", height=3, selectmode="extended")
     prof_tree.heading("active", text="On")
     prof_tree.heading("name", text="Profile Name")
     prof_tree.heading("voice", text="Assigned Voice")
@@ -715,41 +721,58 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     prof_tree.configure(yscrollcommand=prof_scroll.set)
     prof_scroll.pack(side="right", fill="y")
 
+    def on_profile_selection(event=None):
+        selected = prof_tree.selection()
+        enabled = sum(prof_tree.set(name, "active") == "✓" for name in selected)
+        scope = f"{enabled} of {len(selected)} selected profiles enabled" if selected else "All enabled profiles"
+        prof_frame.configure(text=f" Known Voice Profiles  |  Match first: {scope}  |  Ctrl / Shift to select ")
+
+    prof_tree.bind("<<TreeviewSelect>>", on_profile_selection)
+
     def refresh_profiles_table():
+        selected = prof_tree.selection()
+        focus = prof_tree.focus()
+        scroll = prof_tree.yview()[0]
         for r in prof_tree.get_children():
             prof_tree.delete(r)
         meta = load_speaker_profiles_meta()
         for pname, info in sorted(meta.items()):
             mark = "✓" if info.get("enabled", True) else "☐"
             prof_tree.insert("", tk.END, iid=pname, values=(mark, pname, info.get("voice", "⚡ Supertonic [M1]")))
+        prof_tree.selection_set([name for name in selected if name in meta])
+        if focus in meta:
+            prof_tree.focus(focus)
+        prof_tree.yview_moveto(scroll)
+        on_profile_selection()
 
     def toggle_selected_profile(event=None):
         if event is not None:
             item = prof_tree.identify_row(event.y)
             col = prof_tree.identify_column(event.x)
-            if not item:
+            if not item or col != "#1" or event.state & 0x0005:
                 return
-            if event.type == tk.EventType.ButtonPress and col != "#1":
-                return
+            sel = [item]
         else:
             sel = prof_tree.selection()
             if not sel:
                 messagebox.showinfo("Profiles", "Select a profile to toggle On/Off.")
                 return
-            item = sel[0]
         meta = load_speaker_profiles_meta()
-        if item in meta:
-            meta[item]["enabled"] = not meta[item].get("enabled", True)
-            save_speaker_profiles_meta(meta)
-            refresh_profiles_table()
+        for item in sel:
+            if item in meta:
+                meta[item]["enabled"] = not meta[item].get("enabled", True)
+        save_speaker_profiles_meta(meta)
+        refresh_profiles_table()
+        return "break"
 
     prof_tree.bind("<Button-1>", toggle_selected_profile)
-    prof_tree.bind("<Double-1>", lambda e: toggle_selected_profile())
+    prof_tree.bind("<Control-a>", lambda e: prof_tree.selection_set(prof_tree.get_children()))
+    prof_tree.bind("<Escape>", lambda e: prof_tree.selection_remove(prof_tree.selection()))
 
     def delete_selected_profile():
         sel = prof_tree.selection()
-        if not sel:
-            messagebox.showinfo("Profiles", "Select a profile to delete.")
+        if len(sel) != 1:
+            messagebox.showinfo("Profiles", "Select exactly one profile to delete.")
             return
         pname = sel[0]
         if not messagebox.askyesno("Delete Profile", f"Delete voice profile '{pname}'?"):
@@ -784,13 +807,38 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             return 0.42
         return 0.50
 
+    def analysis_settings():
+        """Snapshot Tk controls once for a single analysis or the entire batch."""
+        selected = prof_tree.selection()
+        profiles = {}
+        for name, info in load_speaker_profiles_meta().items():
+            if not info.get("enabled", True) or (selected and name not in selected):
+                continue
+            path = Path(_safe_profile_path(info.get("file", f"{name}.wav")))
+            if path.is_file():
+                profiles[name] = [info.get("voice"), path.name, path.stat().st_mtime_ns]
+        return dict(max_speakers=None if dynamic_var.get() else int(max_spk_spin.get()),
+                    profile_names=sorted(profiles) if selected else None, profiles=profiles,
+                    profile=pitch_profile_var.get(),
+                    similarity_threshold=get_selected_profile_threshold(),
+                    clean_speech=deepfilter_var.get(), separate=sep_var.get())
+
+    def analyze_characters(audio, lines, settings, preview_dir):
+        return analyze(audio, lines, preview_dir=preview_dir, log_cb=log,
+                       max_speakers=settings["max_speakers"], profile=settings["profile"],
+                       profile_names=list(settings["profiles"]),
+                       similarity_threshold=settings["similarity_threshold"])
+
     def reapply_profiles_to_current_project():
+        if analyze_btn.instate(["disabled"]):
+            return
         segments = dub_state["data"].get("subtitles", [])
         if not segments:
             messagebox.showinfo("Profiles", "Load or analyze a video/subtitle project first.")
             return
         speech_audio = (
-            dub_state["data"].get("diarization_audio")
+            dub_state["data"].get("diarization_source")
+            or dub_state["data"].get("diarization_audio")
             or dub_state["data"].get("vocals_audio")
             or dub_state["data"].get("extracted_audio")
         )
@@ -798,43 +846,42 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             messagebox.showwarning("Profiles", "Audio track not found yet. Please run 'Analyze & Detect Characters' first.")
             return
 
-        thresh = get_selected_profile_threshold()
-        max_spks = int(max_spk_spin.get())
-        cur_prof = pitch_profile_var.get()
-        use_df = bool(deepfilter_var.get())
+        settings = analysis_settings()
+        project = dub_state["data"]
+        project_file = dub_state["proj_file"]
+        preview_dir = dub_state["folders"]["speakers"]
         enhanced_wav = os.path.join(dub_state["folders"]["audio"], "diarization_enhanced.wav")
+        controls = (apply_profiles_btn, analyze_btn, dub_btn, batch_dub_btn)
+
+        def set_controls(state):
+            for button in controls:
+                button.configure(state=state)
 
         def worker():
             try:
                 diar_audio = speech_audio
-                if use_df:
+                if settings["clean_speech"] and diar_audio != enhanced_wav:
                     diar_audio = run_job("enhance", log, input_wav=diar_audio, output_wav=enhanced_wav)
-                log(f"[Profiles] Re-applying active voice profiles (threshold={thresh:.2f})...")
-                segs_copy = [dict(s) for s in segments]
-                new_segs, new_spks = analyze(
-                    diar_audio, segs_copy, max_speakers=max_spks, preview_dir=dub_state["folders"]["speakers"],
-                    log_cb=log, profile=cur_prof, similarity_threshold=thresh
-                )
-                for seg in new_segs:
-                    spk = seg.get("speaker", "Speaker_01")
-                    spk_data = new_spks.get(spk, {})
-                    if spk_data.get("is_profile") and spk_data.get("assigned_voice"):
-                        seg["assigned_voice"] = spk_data["assigned_voice"]
-                    else:
-                        st_v = spk_data.get("supertonic_voice", "M1")
-                        seg["assigned_voice"] = f"⚡ Supertonic [{st_v}]"
-
-                dub_state["data"]["subtitles"] = new_segs
-                dub_state["data"]["speakers"] = new_spks
-                dub_state["data"]["steps_completed"]["diarization"] = True
-                save_project(dub_state["data"], dub_state["proj_file"])
+                log(f"[Profiles] Applying voice profiles (threshold={settings['similarity_threshold']:.2f})...")
+                new_segs, new_spks = analyze_characters(diar_audio, segments, settings, preview_dir)
+                if dub_state["data"] is not project:
+                    log("[Profiles] The active project changed. Results discarded.")
+                    return
+                project.update(subtitles=new_segs, speakers=new_spks, diarization_settings=settings,
+                               diarization_audio=diar_audio)
+                project["steps_completed"]["diarization"] = True
+                project["steps_completed"]["final_export"] = False
+                save_project(project, project_file)
                 root.after(0, refresh_speaker_table)
                 root.after(0, refresh_subtitle_table)
                 log("[Profiles] Voice profiles applied to current project.")
             except Exception as exc:
                 log(f"[Profiles Error] {exc}")
-                root.after(0, lambda: messagebox.showerror("Profile Error", str(exc)))
+                root.after(0, messagebox.showerror, "Profile Error", str(exc))
+            finally:
+                root.after(0, set_controls, "normal")
 
+        set_controls("disabled")
         threading.Thread(target=worker, daemon=True).start()
 
     prof_ctrl = ttk.Frame(prof_frame)
@@ -846,11 +893,14 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     prof_sens_var = tk.StringVar(value="Balanced (0.50)")
     prof_sens_combo = ttk.Combobox(prof_r1, textvariable=prof_sens_var, values=["Strict (0.58)", "Balanced (0.50)", "Loose (0.42)"], width=15, state="readonly")
     prof_sens_combo.pack(side="left", padx=2)
-    ttk.Button(prof_r1, text="🔄 Apply Profiles Now", style="Accent.TButton", command=reapply_profiles_to_current_project).pack(side="left", padx=3)
+    apply_profiles_btn = ttk.Button(prof_r1, text="🔄 Apply Profiles Now", style="Accent.TButton",
+                                    command=reapply_profiles_to_current_project)
+    apply_profiles_btn.pack(side="left", padx=3)
 
     prof_r2 = ttk.Frame(prof_ctrl)
     prof_r2.pack(fill="x", pady=1)
     ttk.Button(prof_r2, text="Toggle On/Off", command=lambda: toggle_selected_profile(None)).pack(side="left", padx=2)
+    ttk.Button(prof_r2, text="Clear Selection", command=lambda: prof_tree.selection_remove(prof_tree.selection())).pack(side="left", padx=2)
     ttk.Button(prof_r2, text="🗑 Delete", command=delete_selected_profile).pack(side="left", padx=2)
     ttk.Button(prof_r2, text="📁 Folder", command=lambda: os.startfile(SPEAKER_PROFILES_DIR) if os.name == 'nt' else subprocess.run(['xdg-open', SPEAKER_PROFILES_DIR])).pack(side="left", padx=2)
 
@@ -1000,13 +1050,13 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
     sub_tree.heading("id", text="#", command=lambda: sort_treeview(sub_tree, "id", sub_tree_sort_state))
     sub_tree.heading("time", text="Timing", command=lambda: sort_treeview(sub_tree, "time", sub_tree_sort_state))
-    sub_tree.heading("speaker", text="Character", command=lambda: sort_treeview(sub_tree, "speaker", sub_tree_sort_state))
+    sub_tree.heading("speaker", text="Character (? = review)", command=lambda: sort_treeview(sub_tree, "speaker", sub_tree_sort_state))
     sub_tree.heading("voice", text="Assigned Voice", command=lambda: sort_treeview(sub_tree, "voice", sub_tree_sort_state))
     sub_tree.heading("text", text="Subtitle Text", command=lambda: sort_treeview(sub_tree, "text", sub_tree_sort_state))
 
     sub_tree.column("id", width=45, anchor="center")
     sub_tree.column("time", width=180, anchor="center")
-    sub_tree.column("speaker", width=95, anchor="center")
+    sub_tree.column("speaker", width=145, anchor="center")
     sub_tree.column("voice", width=220, anchor="w")
     sub_tree.column("text", width=480, anchor="w")
 
@@ -1040,13 +1090,14 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     assigned_v = f"⚡ Supertonic [{spk_data['supertonic_voice']}]"
                 else:
                     assigned_v = "⚡ Supertonic [M1]"
-            if default_engine != "supertonic" and not s.get("voice_override"):
+            if default_engine != "supertonic" and not s.get("voice_override") and not speakers.get(spk, {}).get("is_profile"):
                 st_voice = speakers.get(spk, {}).get("supertonic_voice") or "M1"
                 if assigned_v == f"⚡ Supertonic [{st_voice}]":
                     assigned_v = engine_var.get()
 
             time_str = f"{format_timestamp_srt(s['start'])} --> {format_timestamp_srt(s['end'])}"
-            sub_tree.insert("", tk.END, iid=str(sid), values=(sid, time_str, spk, assigned_v, s.get("text", "")))
+            display_name = f"? {spk}" if s.get("speaker_uncertain") else spk
+            sub_tree.insert("", tk.END, iid=str(sid), values=(sid, time_str, display_name, assigned_v, s.get("text", "")))
 
     def on_default_engine_change(event=None):
         if engine_var.get() in CLONE_ENGINES:
@@ -1167,7 +1218,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 pairs.append((full_vid_path, sub_path))
         return pairs
 
-    def process_analyze(v_path, srt_p=None, is_batch=False):
+    def process_analyze(v_path, settings, srt_p=None, is_batch=False):
         try:
             if not os.path.exists(v_path):
                 if not is_batch:
@@ -1218,7 +1269,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             if dub_state["cancel_requested"]:
                 return False
 
-            use_sep = sep_var.get()
+            use_sep = settings["separate"]
             dub_state["data"]["use_separation"] = use_sep
             speech_audio = extracted_audio
 
@@ -1241,7 +1292,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 extracted_center = center_wav
 
             diarization_audio = extracted_center if extracted_center and os.path.exists(extracted_center) else speech_audio
-            if deepfilter_var.get():
+            dub_state["data"]["diarization_source"] = diarization_audio
+            if settings["clean_speech"]:
                 enhanced_wav = os.path.join(dub_state["folders"]["audio"], "diarization_enhanced.wav")
                 diarization_audio = run_job("enhance", log, input_wav=diarization_audio, output_wav=enhanced_wav)
             dub_state["data"]["diarization_audio"] = diarization_audio
@@ -1295,35 +1347,28 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             existing_speakers = dub_state["data"].get("speakers", {})
             force_re = force_reanalyze_var.get()
 
-            if has_diarization and existing_speakers and not force_re:
+            reuse = matches_diarization_settings(dub_state["data"], settings) and not track_changed
+            if settings["max_speakers"] is None:
+                previous = dub_state["data"].get("subtitles", [])
+                reuse = reuse and len(previous) == len(segments) and all(
+                    (old["start"], old["end"]) == (new["start"], new["end"])
+                    for old, new in zip(previous, segments))
+            if has_diarization and existing_speakers and not force_re and reuse:
                 log(f"[Analysis] Using existing character analysis and voice assignments from project ({len(existing_speakers)} characters). Diarization skipped.")
                 speakers = existing_speakers
                 segments = sync_subtitles_with_disk(dub_state["data"].get("subtitles", []), segments, speakers)
                 prog_var.config(value=80)
             else:
-                max_spks = int(max_spk_spin.get())
-                cur_prof = pitch_profile_var.get()
-                prof_thresh = get_selected_profile_threshold()
-                segments, speakers = analyze(
-                    diarization_audio, segments, max_speakers=max_spks, preview_dir=dub_state["folders"]["speakers"],
-                    log_cb=log, profile=cur_prof, similarity_threshold=prof_thresh
-                )
+                segments, speakers = analyze_characters(
+                    diarization_audio, segments, settings, dub_state["folders"]["speakers"])
                 prog_var.config(value=80)
 
                 if dub_state["cancel_requested"]:
                     return False
 
-                # Assign each subtitle line its character's default voice (Supertonic or Voice Profile)
-                for seg in segments:
-                    spk = seg.get("speaker", "Speaker_01")
-                    spk_data = speakers.get(spk, {})
-                    if spk_data.get("is_profile") and spk_data.get("assigned_voice"):
-                        seg["assigned_voice"] = spk_data["assigned_voice"]
-                    else:
-                        st_v = spk_data.get("supertonic_voice", "M1")
-                        seg["assigned_voice"] = f"⚡ Supertonic [{st_v}]"
-
+                dub_state["data"]["diarization_settings"] = settings
                 dub_state["data"]["steps_completed"]["diarization"] = True
+                dub_state["data"]["steps_completed"]["final_export"] = False
 
             dub_state["data"]["subtitles"] = segments
             dub_state["data"]["speakers"] = speakers
@@ -1688,15 +1733,15 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 whisper_sub_btn.config(state="normal")
             cancel_btn.config(state="disabled")
 
-    def task_analyze():
+    def task_analyze(settings):
         v = video_entry.get().strip()
         s = sub_entry.get().strip()
-        process_analyze(v, srt_p=s, is_batch=False)
+        process_analyze(v, settings, srt_p=s, is_batch=False)
 
     def task_dub():
         process_dub(is_batch=False)
 
-    def task_batch_dub():
+    def task_batch_dub(settings):
         try:
             v_entry_val = video_entry.get().strip()
             if v_entry_val and os.path.exists(v_entry_val):
@@ -1740,7 +1785,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     break
 
                 # Check: if video is already dubbed and .srt is unchanged, skip
-                if not force_reanalyze_var.get() and is_batch_video_up_to_date(vid_file, sub_file, tgt_lang, default_engine, clone_engine):
+                if not force_reanalyze_var.get() and is_batch_video_up_to_date(
+                        vid_file, sub_file, tgt_lang, default_engine, clone_engine, settings):
                     log(f"[Batch] ({b_idx + 1}/{total_videos}) Video {os.path.basename(vid_file)} already up to date (.srt unchanged). Skipping.")
                     completed_count += 1
                     continue
@@ -1759,7 +1805,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 ])
 
                 # Step 1: Character Analysis & Audio Separation
-                ok_analyze = process_analyze(vid_file, srt_p=sub_file, is_batch=True)
+                ok_analyze = process_analyze(vid_file, settings, srt_p=sub_file, is_batch=True)
                 if dub_state["cancel_requested"]:
                     break
                 if not ok_analyze:
@@ -1838,9 +1884,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 messagebox.showerror("Error", f"Failed to delete project file: {e}")
 
     reset_proj_btn.config(command=reset_project_memory)
-    analyze_btn.config(command=lambda: threading.Thread(target=task_analyze, daemon=True).start())
+    analyze_btn.config(command=lambda: threading.Thread(target=task_analyze, args=(analysis_settings(),), daemon=True).start())
     dub_btn.config(command=lambda: threading.Thread(target=task_dub, daemon=True).start())
-    batch_dub_btn.config(command=lambda: threading.Thread(target=task_batch_dub, daemon=True).start())
+    batch_dub_btn.config(command=lambda: threading.Thread(target=task_batch_dub, args=(analysis_settings(),), daemon=True).start())
     cancel_btn.config(command=lambda: dub_state.update({"cancel_requested": True}))
     export_work_btn.config(command=handle_export_work)
     import_work_btn.config(command=handle_import_work)

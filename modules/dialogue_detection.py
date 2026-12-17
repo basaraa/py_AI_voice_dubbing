@@ -32,7 +32,7 @@ def pyannote_path(log):
         return hf_hub_download(PYANNOTE_REPO, "onnx/model.onnx", token=False)
 
 
-def whisper_path(size, log):
+def whisper_path(size, log, *, local_only=False):
     """Fetch missing Small files once and keep Medium strictly cache-only."""
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
@@ -45,7 +45,7 @@ def whisper_path(size, log):
         path = None
     if path and all((Path(path) / name).is_file() for name in required):
         return path
-    if size != "small":
+    if local_only or size != "small":
         raise FileNotFoundError(f"No complete local copy of {repo}")
     log("[Dialogue] Downloading missing Whisper Small files from Hugging Face (up to 486 MB)...")
     path = snapshot_download(repo, allow_patterns=required, max_workers=1, token=False)
@@ -78,14 +78,14 @@ def load_detectors(log):
     segmentation = whisper = None
     try:
         import onnxruntime as ort
-        path = pyannote_path(log)
+        path = local_onnx(PYANNOTE_REPO)
         segmentation = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
         log("[Dialogue] Pyannote segmentation active on CPU.")
     except Exception as exc:
         log(f"[Dialogue] Pyannote unavailable ({exc}). Overlap detection disabled.")
     for size in ("small", "medium"):
         try:
-            path = whisper_path(size, log)
+            path = whisper_path(size, log, local_only=True)
             whisper = preferred_verifier(path, size, log)
             break
         except Exception as exc:
@@ -225,9 +225,17 @@ def dialogue_samples(audio_path, segments, vad, extract, resample, log):
                     log(f"[Dialogue] Word verification failed ({exc}). Using acoustic evidence only.")
                     whisper = None
             choice = select_turn(turns, words)
+            solo = len({t[2] for t in turns}) == 1
+            # Missing word timestamps do not rule out speech. Keep solo VAD
+            # evidence available for matching, never as a strong reference.
+            if choice is None and solo and (vad is not None or labels is not None):
+                choice = select_turn(turns, None)
             if choice is None:
                 continue
             _, who, ranges, count, confidence = choice
+            if solo and who:
+                # Retain the full solo turn across pauses and unaligned words.
+                ranges = [(a, b) for a, b, _ in turns]
             clip = np.concatenate([audio[round(a*RATE):round(b*RATE)] for a, b in ranges])[:5*RATE]
             clip, _, ratio = extract(clip, RATE, vad_model=vad)
             seconds = len(clip) / RATE
@@ -237,15 +245,15 @@ def dialogue_samples(audio_path, segments, vad, extract, resample, log):
             acoustic = whisper is None and (labels is not None or vad is not None)
             reliable = seconds >= 1.5 and (ratio >= .70 or vad is None) and (verified or acoustic)
             # Do not let competing solo voices in a single cue train a profile.
-            if len({t[2] for t in turns}) > 1:
+            if not solo:
                 reliable = False
             line.update(speech_ratio=float(ratio), speech_seconds=seconds,
                         verified_words=count, word_confidence=confidence)
             samples.append(dict(index=i, clip=clip.copy(), seconds=seconds, strong=reliable,
                                 eligible=(confidence >= .6 or acoustic) and seconds >= .6
                                 and (vad is None or ratio >= .4)
-                                and len({t[2] for t in turns}) == 1,
-                                window=offset, who=who, conflicts=conflicts))
+                                and solo,
+                                solo=solo, window=offset, who=who, conflicts=conflicts))
     log(f"[Dialogue] {len(samples)} usable lines, {sum(s['strong'] for s in samples)} clean references.")
     return samples
 
@@ -254,33 +262,10 @@ def unit(vector):
     return vector / max(float(np.linalg.norm(vector)), 1e-8)
 
 
-def incompatible(a, b):
-    return (a["window"] == b["window"] and
-            tuple(sorted((a["who"], b["who"]))) in a["conflicts"])
-
-
 def cluster_references(refs):
-    """Average-link cosine clustering with a soft gender penalty and hard overlap exclusions."""
-    from scipy.cluster.hierarchy import linkage
-    from scipy.spatial.distance import pdist
-
-    if len(refs) < 2:
-        return [refs] if refs else []
-    vectors = np.stack([r["vector"] for r in refs])
-    probabilities = np.array([r["female"] for r in refs])[:, None]
-    distances = pdist(vectors, "cosine")
-    distances += .16 * pdist(probabilities, "sqeuclidean")
-    groups = {i: [r] for i, r in enumerate(refs)}
-    for k, (a, b, distance, _) in enumerate(linkage(distances, method="average")):
-        if distance > .52:
-            break
-        a, b = int(a), int(b)
-        if a not in groups or b not in groups:
-            continue
-        if any(incompatible(x, y) for x in groups[a] for y in groups[b]):
-            continue
-        groups[len(refs) + k] = groups.pop(a) + groups.pop(b)
-    return list(groups.values())
+    """Return bounded groups of compatible solo turns before profile assignment."""
+    from modules.speaker_identification import reference_groups
+    return [group["members"] for group in reference_groups(refs)]
 
 
 def voice_reference(group):
@@ -310,86 +295,34 @@ def rank_groups(groups, lines):
     return [groups[i] for i in np.argsort(-priority, kind="stable")]
 
 
-def saved_match(vector, profiles, threshold):
-    ranked = sorted(((float(vector @ unit(np.asarray(p["embedding"]))), j)
-                     for j, p in enumerate(profiles)
-                     if np.shape(p["embedding"]) == vector.shape), reverse=True)
-    if not ranked or ranked[0][0] < threshold:
-        return None
-    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < .04:
-        return None
-    return profiles[ranked[0][1]]
-
-
 def identify(samples, lines, limit, profiles, threshold, log):
-    """Separate character identity from the limited set of output speaker slots."""
-    refs = [s for s in samples if s["strong"]]
-    short = [s for s in samples if s["eligible"] and not s["strong"]]
-    if not refs:
-        log("[Dialogue] No long references. Using shorter solo speech where available.")
-    # Bound quadratic linkage memory and retain coverage across the entire film.
-    if len(refs) > 2000:
-        refs = [refs[i] for i in np.linspace(0, len(refs)-1, 2000, dtype=int)]
-    groups = [voice_reference(group) for group in cluster_references(refs)]
-    # A supporting character may never speak for 1.5 seconds at a time.
-    # Require repeated evidence before promoting short lines alongside long ones.
-    if len(short) > 1000:
-        short = [short[i] for i in np.linspace(0, len(short)-1, 1000, dtype=int)]
-    for group in cluster_references(short):
-        if refs and len(group) < 2 and not saved_match(group[0]["vector"], profiles, threshold):
-            continue
-        candidate = voice_reference(group)
-        if all(float(candidate["center"] @ g["center"]) < .44 or
-               any(incompatible(x, y) for x in group for y in g["members"]) for g in groups):
-            groups.append(candidate)
-    if not groups and samples:
-        log("[Dialogue] Insufficient reference speech. No automatic voice training.")
-    ordered = rank_groups(groups, lines) if groups else []
-    matched = {}
-    membership = {}
-    reserved = {p["name"] for p in profiles}
-    slots = []
-    number = 0
-    for i, g in enumerate(ordered):
-        g["id"] = f"Identity_{i+1:03d}"
-        profile = saved_match(g["center"], profiles, threshold)
-        if profile:
-            name = profile["name"]
-            if not any(incompatible(x, y) for other in ordered[:i] if other.get("slot") == name
-                       for x in g["members"] for y in other["members"]):
-                g["slot"] = name
-                matched[name] = profile
-        if "slot" not in g and len(slots) < limit:
-            number += 1
-            while f"Speaker_{number:02d}" in reserved:
-                number += 1
-            g["slot"] = f"Speaker_{number:02d}"
-            slots.append(g)
-        if "slot" not in g:
-            # Sharing a voice must never change that voice's reference statistics.
-            target = max(slots, key=lambda t: float(t["center"] @ g["center"])
-                         - .5 * abs(t["female"] - g["female"]))
-            g["slot"] = target["slot"]
-            g["overflow"] = True
-        for s in g["members"]:
-            membership[s["index"]] = g
-        if not g.get("overflow"):
-            for s in g["clean"]:
-                lines[s["index"]]["voice_reference"] = True
+    """Recognize the full cast before applying the optional automatic voice limit."""
+    from collections import Counter
+    from modules.speaker_identification import identify_characters
 
-    for s in samples:
-        line = lines[s["index"]]
-        g = membership.get(s["index"])
-        if g is None:
-            scores = sorted(((match_score(s, ref), j) for j, ref in enumerate(ordered)
-                             if not any(incompatible(s, other) for other in ref["members"])),
-                            reverse=True)
-            if not scores:
-                continue
-            g = ordered[scores[0][1]]
-            line["speaker_uncertain"] = (scores[0][0] < .4 or
-                                         (len(scores) > 1 and scores[0][0]-scores[1][0] < .06))
-        line.update(speaker=g["slot"], detected_identity=g["id"])
-    log(f"[Dialogue] {len(ordered)} identities, {len(slots)} automatic voices, {len(matched)} saved profiles.")
+    matched, identities = identify_characters(samples, lines, profiles, threshold, dynamic=limit is None)
+    counts = Counter(line.get("detected_identity") for line in lines)
+    unresolved = counts.pop(None, 0)
+    if profiles:
+        hits = sum(line.get("speaker") in matched for line in lines)
+        log(f"[Profiles] Matched {len(matched)} of {len(profiles)} loaded profiles across {hits} lines.")
+    automatic = [name for name in identities if name not in matched]
+    slots = automatic[:limit]
+    if len(automatic) > len(slots):
+        # Automatic identities are ranked by speaking time, recurrence and scene coverage.
+        # Never borrow a saved profile or let a secondary voice train the primary one.
+        overflow = {}
+        for name in automatic[limit:]:
+            group = identities[name]
+            overflow[name] = max(slots, key=lambda slot: (
+                float(identities[slot]["center"] @ group["center"])
+                - .5 * abs(identities[slot]["female"] - group["female"])))
+        for line in lines:
+            if line.get("speaker") in overflow:
+                line.update(speaker=overflow[line["speaker"]], voice_reference=False, shared_voice=True)
+    log(f"[Dialogue] {len(identities)} identities, {len(slots)} automatic voices, "
+        f"{len(matched)} saved profiles.")
+    log(f"[Dialogue] {sum(n == 1 for n in counts.values())} single-line identities, "
+        f"{unresolved} lines without a reliable identity.")
     return matched
 

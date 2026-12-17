@@ -219,6 +219,10 @@ def sync_subtitles_with_disk(old_subs, new_subs, speakers):
         if matched_old:
             new_s["speaker"] = matched_old.get("speaker", "Speaker_01")
             new_s["assigned_voice"] = matched_old.get("assigned_voice", "")
+            for key in ("speaker_uncertain", "detected_identity", "shared_voice", "voice_reference", "speech_seconds",
+                        "speech_ratio", "verified_words", "word_confidence", "f0", "seg_gender", "seg_female_prob"):
+                if key in matched_old:
+                    new_s[key] = matched_old[key]
             if matched_old.get("voice_override"):
                 new_s["voice_override"] = True
             # Zachovaj audio_chunk_key pre cache reuse v process_dub
@@ -237,8 +241,16 @@ def sync_subtitles_with_disk(old_subs, new_subs, speakers):
 
     return synced
 
+def matches_diarization_settings(project, settings):
+    """Keep legacy manual assignments until dynamic mode or a selection is requested."""
+    previous = project.get("diarization_settings")
+    if previous is None:
+        return settings["max_speakers"] is not None and settings["profile_names"] is None
+    return previous == settings
+
+
 def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
-                              default_engine="supertonic", clone_engine="higgs"):
+                              default_engine="supertonic", clone_engine="higgs", settings=None):
     """
     Checks whether a video has already been successfully dubbed and exported,
     and ensures the .srt subtitle file has not been modified since the export.
@@ -255,6 +267,8 @@ def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
         return False
 
     if not p_data.get("steps_completed", {}).get("final_export", False):
+        return False
+    if settings is not None and not matches_diarization_settings(p_data, settings):
         return False
 
     export = p_data.get("dub_export")

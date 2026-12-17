@@ -22,6 +22,7 @@ py_AI_voice_dubbing/
     ├── subtitles.py                # SRT/VTT/ASS parsing, dialogue text extraction, sentence tokenizer
     ├── diarization.py              # Speaker segmentation, F0 pitch/gender analysis, voice matching
     ├── dialogue_detection.py       # Subtitle windows, offline word/overlap filters, speaker references
+    ├── speaker_identification.py   # Shared voice identification for fixed and dynamic character counts
     ├── mixer.py                    # Audio mixer, Foley/SFX passthrough, ducking, video muxing
     ├── narration_core.py           # Shared Tab 2 text/subtitle-to-MP3 synthesis core (GUI + CLI)
     ├── multi_file_narration.py     # Backward-compatible re-exporter for tab2_multi_file

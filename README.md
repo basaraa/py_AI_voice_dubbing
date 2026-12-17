@@ -15,12 +15,12 @@ An advanced, offline-first local AI dubbing and multi-voice narration studio bui
   * **Smart Audio Track Selection**: Automatically probes streams via `ffprobe`, skips existing `AI Dubbing` tracks when re-dubbing MKVs, and preserves the original audio track; includes a compact **Track:** selector for multi-audio videos.
   * Uses **HTDemucs** (`--two-stems vocals`) to isolate clean dialogue while isolating the background music and sound effects (BGM & SFX).
 * **AI Character Diarization & F0 Pitch Profiling**:
-  * Offline speaker clustering via **SpeechBrain ECAPA-TDNN** or **Resemblyzer**.
+  * Offline speaker clustering via **WeSpeaker**, **SpeechBrain ECAPA-TDNN** or **Resemblyzer**.
   * **Dual Pitch Profiles**:
     * **Asia (China, Japan, Korea)** *(Default)*: Tailored for tonal and pitch-accent languages with higher fundamental frequencies (Male: < 160 Hz, Female: > 185 Hz, Dead-zone: 160–185 Hz).
     * **Western / Europe (US, EU)**: Tailored for lower European male pitches (Male: < 142 Hz, Female: > 168 Hz, Dead-zone: 142–168 Hz).
   * Automatically tags gender (`Male 👨`, `Female 👩`, `? Uncertain`) and assigns suitable voices.
-  * Silent subtitles (e.g., text/signs on walls, graphic cards, scene breaks) automatically default to `Speaker_01` with voice `⚡ Supertonic [M1]`.
+  * In dynamic mode, lines without usable speech go to `Review`. They never train a character or a saved profile.
 * **Character Voice Audition & Customization**:
   * **▶ Play Original Clip (Video)**: Instant playback of the character's real original dialogue slice cut directly from the video vocals, making it effortless to identify the character and verify their real voice/gender.
   * **▶ Test**: Instant compact playback (25 ms cached) of whichever voice is currently chosen in the dropdown.
@@ -96,6 +96,7 @@ py_AI_voice_dubbing/
     ├── config.py                   # Runtime patches, device/CUDA config, paths, and voice catalogs
     ├── audio_utils.py              # FFmpeg/ffprobe wrappers, track detection, F0 pitch, VRAM, Demucs separation
     ├── diarization.py              # ECAPA-TDNN/Resemblyzer speaker clustering & Known Voice Profile matching
+    ├── speaker_identification.py   # Shared voice identification for fixed and dynamic character counts
     ├── subtitles.py                # SRT/ASS parsing, sentence splitting, and project.json state sync
     ├── mixer.py                    # Anti-collision dialogue assembly, adaptive SFX mixer & video export
     ├── gui/                        # Procedural Tkinter GUI package
@@ -229,8 +230,13 @@ voice_dub/
    * **Language**: Select target language (`cs`, `sk`, `ja`, `en`, `de`, `pl`).
    * **Gender / F0**: Choose `Asia (China, Japan, Korea)` for Asian films/anime, or `Western / Europe` for European/American content.
    * **Ducking**: Leave at `0%` to preserve all background music and sound effects at full volume.
+   * Enable **Dynamic Characters** next to **Clean Speech** to disable the **Max Characters** limit. Each detected identity gets its own character. Supertonic has five voices per gender, so larger casts may reuse a synthesis voice.
+   * In **Known Voice Profiles**, use Ctrl-click to select individual rows or Shift-click for a range. Only enabled profiles in the selection participate. **Clear Selection** restores all enabled profiles. Clicking the **On** column changes whether a profile is enabled.
 4. **Step 1: Analyze & Diarize**:
    * Click **▶ 1. Analyze & Diarize**.
+   * Both modes check the chosen profiles first and group the remaining speech by voice. A matched profile keeps its assigned voice. **Max Characters** limits automatic voice assignments only. Additional identities can share a voice without contributing to its reference samples. Use **Apply Profiles Now** to repeat recognition on an open project. Reanalysis replaces previous line assignments.
+   * Check lines marked with `?` in the Character column before exporting. Weak, noisy or overlapping speech can lead to missed matches or extra characters. Each subtitle cue retains one character.
+   * A short reply can match a saved profile even if it is that character's only line. The detector checks recurring voices across scenes and uses neighboring subtitles when the audio also supports a continuation. Dynamic mode sends unresolved short replies to `Review`. The log reports profile coverage and single-line identities. For older saved results, select **Force re-analyze characters** before analysis to run the updated detector.
    * The system separates audio with HTDemucs, detects distinct characters, and estimates pitch.
    * Preview characters in the table and customize their default voices using the **Voice for character** dropdown and **✔ Assign Voice to Character**.
 5. **Customize Subtitle Lines (Optional)**:

@@ -340,6 +340,9 @@ def resolve_voice_for_subtitle(assigned_voice_str, spk, state, lang_code="cs",
     speakers = state.get("data", {}).get("speakers", {})
     spk_info = speakers.get(spk, {})
     label = (assigned_voice_str or "").strip()
+    if spk_info.get("is_profile") and not voice_override:
+        label = spk_info.get("assigned_voice") or label
+        voice_override = True
     custom_voice = spk_info.get("custom_voice_path")
     supertonic_voice = spk_info.get("supertonic_voice") or (
         "F1" if spk_info.get("avg_f0", 140.0) >= 175.0 else "M1"
@@ -373,6 +376,10 @@ def resolve_voice_for_subtitle(assigned_voice_str, spk, state, lang_code="cs",
 
     # Edge-TTS
     if "edge" in label.lower() or "neural" in label.lower():
+        for entries in EDGE_TTS_VOICE_CATALOG.values():
+            for display, voice_id in entries:
+                if label == f"🎙️ [Edge] {display}":
+                    return "edge", voice_id, None
         m = re.search(r'([a-z]{2}-[A-Z]{2}-\w+Neural)', label)
         if m:
             return "edge", m.group(1), None
