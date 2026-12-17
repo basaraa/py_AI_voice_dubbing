@@ -36,6 +36,9 @@ def ensure_tts_dependencies():
             print(f"[TTS Setup] Installation failed. Restart with an internet connection to retry. {exc}")
 
     required_packages = {
+        "silero-vad": "5.1",
+        "faster-whisper": "1.0.0",
+        "onnxruntime": "1.18.0",
         "accelerate": "0.29",
         "bitsandbytes": "0.48",
         "s3tokenizer": "0.3.0",
@@ -50,7 +53,8 @@ def ensure_tts_dependencies():
     missing = [
         f"{package}>={minimum}"
         for package, minimum in required_packages.items()
-        if installed_version(package) == Version("0") or installed_version(package) < Version(minimum)
+        if not (package == "onnxruntime" and installed_version("onnxruntime-gpu") >= Version(minimum))
+        and (installed_version(package) == Version("0") or installed_version(package) < Version(minimum))
     ]
     if installed_version("transformers") < Version("5.5.4"):
         missing.append("transformers==5.5.4")

@@ -24,23 +24,24 @@ import numpy as np
 import soundfile as sf
 import sounddevice as sd
 
+from modules.ai_worker import analyze, run_job
 from modules.config import (
     SCRIPT_DIR, VOICES_DIR, SPEAKER_PROFILES_DIR, PROFILES_META_FILE,
-    SAMPLE_RATE, DEVICE, SUPERTONIC_MALE_RANKED
+    SAMPLE_RATE, SUPERTONIC_MALE_RANKED
 )
 from modules.audio_utils import (
-    run_cmd, clear_vram, format_timestamp_srt, scan_voices_directory,
+    run_cmd, format_timestamp_srt, scan_voices_directory,
     get_all_available_voices, resolve_voice_for_subtitle, sort_treeview,
     extract_audio_from_video, separate_sources,
-    extract_center_channel_for_diarization, enhance_speech_deepfilternet,
+    extract_center_channel_for_diarization,
     record_voice_usage,
     get_or_create_reference_transcription, get_audio_duration,
     get_video_audio_tracks, pick_best_source_audio_track, validate_dubbing_reference
 )
 from modules.diarization import (
     load_speaker_profiles_meta, save_speaker_profiles_meta, _safe_profile_path,
-    create_speaker_profile_from_segments, assign_supertonic_voices_to_speakers,
-    diarize_segments_direct, build_speakers_dict, generate_speaker_previews,
+    assign_supertonic_voices_to_speakers,
+    build_speakers_dict,
     get_valid_voice_path, merge_continuous_subtitles
 )
 from modules.subtitles import (
@@ -51,7 +52,6 @@ from modules.subtitles import (
 )
 from modules.mixer import (
     apply_studio_vocal_clarity, fit_audio_strictly_to_slot,
-    assemble_dialogue_track_anticollision, create_adaptive_master_mix,
     mix_and_export_video
 )
 from modules.tts import DynamicDubbingEngine, play_any_voice_sample, validate_tts_language
@@ -415,12 +415,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 v_name = spk_data.get("supertonic_voice", "M1")
                 test_wav = os.path.join(VOICES_DIR, f"preview_st_{v_name}.wav")
                 if not os.path.exists(test_wav):
-                    engine = DynamicDubbingEngine(target_lang=lang_combo.get().strip(), engine_type="supertonic")
-                    engine.ensure_supertonic_loaded(log_cb=log)
-                    style = engine.supertonic_model.get_voice_style(voice_name=v_name)
-                    sample_txt = "This is a sample voice for dubbing synthesized with Supertonic."
-                    wav, _ = engine.supertonic_model.synthesize(text=sample_txt, voice_style=style, lang=lang_combo.get().strip(), total_steps=8, speed=1.0)
-                    engine.supertonic_model.save_audio(wav, test_wav)
+                    run_job("preview", log, voice=v_name, lang=lang_combo.get().strip(),
+                            text="This is a sample voice for dubbing synthesized with Supertonic.",
+                            output=test_wav)
                 data, sr = sf.read(test_wav)
                 sd.stop()
                 sd.play(data, sr)
@@ -811,14 +808,13 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             try:
                 diar_audio = speech_audio
                 if use_df:
-                    diar_audio = enhance_speech_deepfilternet(diar_audio, enhanced_wav, log_cb=log)
+                    diar_audio = run_job("enhance", log, input_wav=diar_audio, output_wav=enhanced_wav)
                 log(f"[Profiles] Re-applying active voice profiles (threshold={thresh:.2f})...")
                 segs_copy = [dict(s) for s in segments]
-                new_segs, new_spks = diarize_segments_direct(
-                    diar_audio, segs_copy, max_speakers=max_spks,
+                new_segs, new_spks = analyze(
+                    diar_audio, segs_copy, max_speakers=max_spks, preview_dir=dub_state["folders"]["speakers"],
                     log_cb=log, profile=cur_prof, similarity_threshold=thresh
                 )
-                generate_speaker_previews(diar_audio, new_spks, dub_state["folders"]["speakers"])
                 for seg in new_segs:
                     spk = seg.get("speaker", "Speaker_01")
                     spk_data = new_spks.get(spk, {})
@@ -933,9 +929,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
         def worker():
             try:
-                pname, dur_sec = create_speaker_profile_from_segments(
-                    v_path, selected_segs, chosen_voice,
-                    speech_audio_path=speech_audio, use_separation=use_sep, log_cb=log
+                pname, dur_sec = run_job(
+                    "profile", log, video_path=v_path, selected_segments=selected_segs,
+                    target_voice_str=chosen_voice, speech_audio_path=speech_audio, use_separation=use_sep
                 )
                 for s in selected_segs:
                     s["speaker"] = pname
@@ -1247,7 +1243,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             diarization_audio = extracted_center if extracted_center and os.path.exists(extracted_center) else speech_audio
             if deepfilter_var.get():
                 enhanced_wav = os.path.join(dub_state["folders"]["audio"], "diarization_enhanced.wav")
-                diarization_audio = enhance_speech_deepfilternet(diarization_audio, enhanced_wav, log_cb=log)
+                diarization_audio = run_job("enhance", log, input_wav=diarization_audio, output_wav=enhanced_wav)
             dub_state["data"]["diarization_audio"] = diarization_audio
 
             if dub_state["cancel_requested"]:
@@ -1268,26 +1264,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                         )
                         if ans:
                             log("[STT] Auto-transcribing dialogue with Whisper...")
-                            from faster_whisper import WhisperModel
-                            whisper = WhisperModel("medium", device=DEVICE, compute_type="float16" if "cuda" in DEVICE else "int8")
-                            segments_raw, _ = whisper.transcribe(speech_audio, vad_filter=True)
-                            segments = []
-                            srt_lines = []
-                            for idx_s, s in enumerate(segments_raw, 1):
-                                if s.text.strip():
-                                    s_start = round(s.start, 3)
-                                    s_end = round(s.end, 3)
-                                    srt_lines.append(f"{idx_s}\n{format_timestamp_srt(s_start)} --> {format_timestamp_srt(s_end)}\n{s.text.strip()}\n")
-                                    segments.append({
-                                        "id": idx_s,
-                                        "start": s_start,
-                                        "end": s_end,
-                                        "text": s.text.strip(),
-                                        "speaker": "Speaker_01",
-                                        "assigned_voice": ""
-                                    })
-                            del whisper
-                            clear_vram()
+                            segments = run_job("transcribe", log, audio=speech_audio)
+                            srt_lines = whisper_srt_lines(segments)
                             base_name = os.path.splitext(os.path.basename(v_path))[0]
                             auto_srt = os.path.join(dub_state["folders"]["subtitles"], f"{base_name}_whisper.srt")
                             with open(auto_srt, "w", encoding="utf-8") as f:
@@ -1308,22 +1286,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     dub_state["data"]["sub_path"] = actual_srt
             else:
                 log("[STT] Transcribing speech to text with Whisper...")
-                from faster_whisper import WhisperModel
-                whisper = WhisperModel("medium", device=DEVICE, compute_type="float16" if "cuda" in DEVICE else "int8")
-                segments_raw, _ = whisper.transcribe(speech_audio, vad_filter=True)
-                segments = []
-                for s in segments_raw:
-                    if s.text.strip():
-                        segments.append({
-                            "id": len(segments) + 1,
-                            "start": round(s.start, 3),
-                            "end": round(s.end, 3),
-                            "text": s.text.strip(),
-                            "speaker": "Speaker_01",
-                            "assigned_voice": ""
-                        })
-                del whisper
-                clear_vram()
+                segments = run_job("transcribe", log, audio=speech_audio)
 
             if dub_state["cancel_requested"]:
                 return False
@@ -1341,17 +1304,14 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 max_spks = int(max_spk_spin.get())
                 cur_prof = pitch_profile_var.get()
                 prof_thresh = get_selected_profile_threshold()
-                segments, speakers = diarize_segments_direct(
-                    diarization_audio, segments, max_speakers=max_spks,
+                segments, speakers = analyze(
+                    diarization_audio, segments, max_speakers=max_spks, preview_dir=dub_state["folders"]["speakers"],
                     log_cb=log, profile=cur_prof, similarity_threshold=prof_thresh
                 )
                 prog_var.config(value=80)
 
                 if dub_state["cancel_requested"]:
                     return False
-
-                log("[Preview] Preparing clean voice samples...")
-                generate_speaker_previews(diarization_audio, speakers, dub_state["folders"]["speakers"])
 
                 # Assign each subtitle line its character's default voice (Supertonic or Voice Profile)
                 for seg in segments:
@@ -1574,19 +1534,6 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
             total_video_dur = get_audio_duration(v_path)
             
-            v_rms = 0.075
-            vocals_file = dub_state["data"].get("vocals_audio")
-            if vocals_file and os.path.exists(vocals_file):
-                v_data, _ = sf.read(vocals_file)
-                if len(v_data.shape) > 1:
-                    v_data = np.mean(v_data, axis=1)
-                active_v = v_data[np.abs(v_data) > 0.015]
-                if len(active_v) > 0:
-                    v_rms = float(np.clip(np.sqrt(np.mean(active_v**2)), 0.050, 0.085))
-
-            log(f"[Mixer] Running Anti-Collision Manager (Matched RMS: {v_rms:.3f})...")
-            dialogue_track = assemble_dialogue_track_anticollision(generated_items, total_video_dur, target_rms=v_rms)
-
             mixed_master_wav = os.path.join(dub_state["folders"]["output"], "final_master_audio.wav")
             orig_audio = dub_state["data"]["extracted_audio"]
             bgm_audio = dub_state["data"].get("bgm_audio", orig_audio)
@@ -1595,8 +1542,11 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             b_vol = float(bg_vol_var.get())
             duck_val = float(duck_var.get())
 
-            log(f"[Mixer] Applying Master Pass-through (Dubbing: {int(d_vol*100)}%, Background: {int(b_vol*100)}%, Ducking: {int(duck_val*100)}%)...")
-            create_adaptive_master_mix(orig_audio, bgm_audio, dialogue_track, generated_items, mixed_master_wav, dlg_vol=d_vol, bg_vol=b_vol, ducking=duck_val)
+            run_job("mix", log, original=orig_audio, background=bgm_audio,
+                    vocals=dub_state["data"].get("vocals_audio"), output=mixed_master_wav,
+                    duration=total_video_dur, dlg_vol=d_vol, bg_vol=b_vol, ducking=duck_val,
+                    items=[{k: item[k] for k in ("start", "end", "final_audio")}
+                           for item in generated_items])
 
             base_vname = os.path.splitext(os.path.basename(v_path))[0]
             timestamp = int(time.time())
@@ -1654,6 +1604,12 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 batch_dub_btn.config(state="normal")
                 cancel_btn.config(state="disabled")
 
+    def whisper_srt_lines(segments):
+        return [
+            f"{s['id']}\n{format_timestamp_srt(s['start'])} --> {format_timestamp_srt(s['end'])}\n{s['text']}\n"
+            for s in segments
+        ]
+
     def task_transcribe_whisper():
         v = video_entry.get().strip()
         if not (v and os.path.exists(v)):
@@ -1691,33 +1647,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             prog_var.config(value=30)
             log(f"[Whisper] Transcribing speech from '{os.path.basename(speech_audio)}' (Medium model)...")
 
-            from faster_whisper import WhisperModel
-            whisper = WhisperModel("medium", device=DEVICE, compute_type="float16" if "cuda" in DEVICE else "int8")
-            segments_raw, info = whisper.transcribe(speech_audio, vad_filter=True)
-
-            srt_lines = []
-            parsed_segments = []
-            idx = 1
-            for s in segments_raw:
-                if dub_state["cancel_requested"]:
-                    break
-                txt = s.text.strip()
-                if txt:
-                    s_start = round(s.start, 3)
-                    s_end = round(s.end, 3)
-                    srt_lines.append(f"{idx}\n{format_timestamp_srt(s_start)} --> {format_timestamp_srt(s_end)}\n{txt}\n")
-                    parsed_segments.append({
-                        "id": idx,
-                        "start": s_start,
-                        "end": s_end,
-                        "text": txt,
-                        "speaker": "Speaker_01",
-                        "assigned_voice": ""
-                    })
-                    idx += 1
-
-            del whisper
-            clear_vram()
+            parsed_segments = run_job("transcribe", log, audio=speech_audio,
+                                      cancelled=lambda: dub_state["cancel_requested"])
 
             if dub_state["cancel_requested"]:
                 log("[Whisper] Cancelled by user.")
@@ -1728,6 +1659,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 messagebox.showinfo("Whisper", "No speech detected in the audio track.")
                 return
 
+            srt_lines = whisper_srt_lines(parsed_segments)
             base_name = os.path.splitext(os.path.basename(v))[0]
             srt_out_path = os.path.join(dub_state["folders"]["subtitles"], f"{base_name}_whisper.srt")
             with open(srt_out_path, "w", encoding="utf-8") as f:

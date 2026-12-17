@@ -50,6 +50,25 @@ def fit_audio_strictly_to_slot(raw_wav, final_wav, allocated_time, eq_persona="n
     if os.path.exists(tmp_in):
         os.remove(tmp_in)
         
+def mix_project_audio(original, background, vocals, output, duration, items,
+                      dlg_vol, bg_vol, ducking, log_cb=print):
+    """Measure vocal loudness in blocks and release all mix buffers before video export."""
+    squares, count = 0.0, 0
+    if vocals and os.path.isfile(vocals):
+        with sf.SoundFile(vocals) as source:
+            for frames in source.blocks(blocksize=65536, always_2d=True):
+                mono = frames.mean(axis=1)
+                active = mono[np.abs(mono) > 0.015]
+                squares += float(np.sum(active ** 2))
+                count += len(active)
+    rms = float(np.clip(np.sqrt(squares / count), 0.050, 0.085)) if count else 0.075
+    log_cb(f"[Mixer] Running Anti-Collision Manager (Matched RMS: {rms:.3f})...")
+    dialogue = assemble_dialogue_track_anticollision(items, duration, target_rms=rms)
+    log_cb(f"[Mixer] Applying Master Pass-through (Dubbing: {int(dlg_vol*100)}%, Background: {int(bg_vol*100)}%, Ducking: {int(ducking*100)}%)...")
+    return create_adaptive_master_mix(original, background, dialogue, items, output,
+                                      dlg_vol=dlg_vol, bg_vol=bg_vol, ducking=ducking)
+
+
 def assemble_dialogue_track_anticollision(subtitles_with_audio, total_duration, target_rms=0.075, sr=SAMPLE_RATE):
     base_samples = int(math.ceil(total_duration * sr))
     full_track = np.zeros(base_samples, dtype=np.float32)
@@ -133,7 +152,7 @@ def create_adaptive_master_mix(orig_audio_path, bgm_audio_path, dialogue_track, 
 
     orig_data = load_and_resample(orig_audio_path, sr)
     bgm_data = load_and_resample(bgm_audio_path, sr)
-    dlg_data = dialogue_track.astype(np.float32)
+    dlg_data = dialogue_track.astype(np.float32, copy=False)
 
     target_len = len(orig_data)
 

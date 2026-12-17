@@ -1,9 +1,9 @@
+from modules.ai_worker import request, run_job, start_worker, stop_worker
 from modules.config import *
 from modules.audio_utils import clear_vram, get_all_available_voices, run_cmd, validate_dubbing_reference
 from modules.tts.supertonic_engine import load_supertonic_model, synthesize_supertonic
 from modules.tts.edge_engine import get_default_edge_voice, synth_edge_async
 from modules.tts.xtts_engine import load_xtts_model, synthesize_xtts
-from modules.tts.higgs_engine import load_higgs_model, synthesize_higgs
 from modules.tts.chatterbox_engine import CHATTERBOX_CHECKPOINTS, load_chatterbox_model, synthesize_chatterbox
 
 
@@ -19,6 +19,7 @@ class DynamicDubbingEngine:
         self.target_lang = target_lang
         self.engine_type = engine_type
         self.state = state or {}
+        self.worker = None
         self.xtts_model = None
         self.supertonic_model = None
         self.supertonic_styles = {}
@@ -79,7 +80,20 @@ class DynamicDubbingEngine:
         active_engine = explicit_engine if explicit_engine else self.engine_type
 
         validate_tts_language(active_engine, self.target_lang)
+        if os.environ.get("DUBBING_AI_WORKER") != "1":
+            if self.worker is None:
+                self.worker = start_worker()
+            if not explicit_voice and active_engine == "supertonic":
+                explicit_voice = self.get_assigned_supertonic_voice(spk_id)
+            elif not explicit_voice and active_engine == "edge":
+                explicit_voice = self.get_assigned_edge_voice(spk_id)
+            return request(self.worker, "speech", log_cb, lang=self.target_lang, text=text,
+                           spk_id=spk_id, ref_voice_wav=ref_voice_wav, output_wav_path=output_wav_path,
+                           target_duration=target_duration, explicit_voice=explicit_voice,
+                           explicit_engine=active_engine, speed=speed)
+
         if active_engine == "higgs":
+            from modules.tts.higgs_engine import load_higgs_model, synthesize_higgs
             self._release_other_gpu_models("higgs")
             if self.higgs_model is None:
                 self.higgs_model = load_higgs_model(log_cb=log_cb)
@@ -124,6 +138,8 @@ class DynamicDubbingEngine:
             return output_wav_path, "neutral"
 
     def unload_model(self):
+        stop_worker(self.worker)
+        self.worker = None
         self.xtts_model = None
         self.supertonic_model = None
         self.supertonic_styles.clear()
@@ -224,11 +240,7 @@ def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print, voice_inf
         test_wav = os.path.join(VOICES_DIR, f"preview_st_{v_id}_{lang_code}.wav")
         if not (os.path.exists(test_wav) and os.path.getsize(test_wav) > 1000):
             st_lang = lang_code if lang_code in ["cs", "sk", "ja", "en", "de", "pl"] else "en"
-            engine = DynamicDubbingEngine(target_lang=lang_code, engine_type="supertonic")
-            engine.ensure_supertonic_loaded(log_cb=log_cb)
-            style = engine.supertonic_model.get_voice_style(voice_name=v_id)
-            wav, _ = engine.supertonic_model.synthesize(text=sample_txt, voice_style=style, lang=st_lang, total_steps=8, speed=1.0)
-            engine.supertonic_model.save_audio(wav, test_wav)
+            run_job("preview", log_cb, voice=v_id, text=sample_txt, lang=st_lang, output=test_wav)
         data, sr = sf.read(test_wav)
         sd.stop()
         sd.play(data, sr)

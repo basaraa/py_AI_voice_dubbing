@@ -5,6 +5,7 @@ from modules.audio_utils import get_or_create_reference_transcription
 def load_xtts_model(log_cb=print):
     """Loads Coqui XTTS-v2 multilingual voice cloning model into GPU VRAM."""
     try:
+        from modules.ai_runtime import DEVICE, torch
         import transformers.pytorch_utils
         if not hasattr(transformers.pytorch_utils, "isin_mps_friendly"):
             transformers.pytorch_utils.isin_mps_friendly = torch.isin

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from modules.audio_utils import convert_dubbing_reference, get_cached_tts_files
-from modules.config import DEVICE, sf, torch
+from modules.config import sf
 
 
 CHATTERBOX_CHECKPOINTS = {
@@ -14,6 +14,7 @@ CHATTERBOX_CHECKPOINTS = {
 
 def load_chatterbox_model(target_lang, log_cb=print):
     try:
+        from modules.ai_runtime import DEVICE, torch
         import perth
         from safetensors.torch import load_file
         from chatterbox.mtl_tts import ChatterboxMultilingualTTS, Conditionals
@@ -53,6 +54,7 @@ def load_chatterbox_model(target_lang, log_cb=print):
 
 def synthesize_chatterbox(state, text, ref_voice_wav, target_lang, output_wav_path):
     model = state["model"]
+    from modules.ai_runtime import torch
     with torch.inference_mode():
         if not ref_voice_wav:
             model.conds = state["default_voice"]

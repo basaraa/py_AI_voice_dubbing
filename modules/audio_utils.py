@@ -122,7 +122,11 @@ def estimate_pitch_f0(audio_chunk, sr=SAMPLE_RATE):
     return float(np.clip(np.median(robust), 65.0, 350.0))
 
 def get_vram_status():
-    if DEVICE == "cuda" and torch.cuda.is_available():
+    torch = sys.modules.get("torch")
+    if torch is None or not hasattr(torch, "cuda"):
+        from modules.ai_worker import memory_status
+        return memory_status()
+    if torch.cuda.is_initialized():
         allocated = torch.cuda.memory_allocated() / (1024 ** 3)
         total = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
         return f"VRAM: {allocated:.2f}GB / {total:.2f}GB"
@@ -130,7 +134,8 @@ def get_vram_status():
 
 def clear_vram():
     gc.collect()
-    if torch.cuda.is_available():
+    torch = sys.modules.get("torch")
+    if torch is not None and hasattr(torch, "cuda") and torch.cuda.is_initialized():
         try:
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
@@ -205,6 +210,7 @@ def get_or_create_reference_transcription(voice_audio_path, log_cb=print):
     # 2. Whisper transcription when companion .txt is absent
     log_cb(f"[Custom Voice] Transcription for '{os.path.basename(voice_audio_path)}' not found. Transcribing with Whisper...")
     try:
+        from modules.ai_runtime import DEVICE
         from faster_whisper import WhisperModel
         whisper = WhisperModel("medium", device=DEVICE, compute_type="float16" if "cuda" in DEVICE else "int8")
         segments, _ = whisper.transcribe(voice_audio_path, vad_filter=True)
@@ -572,6 +578,7 @@ def enhance_speech_deepfilternet(input_wav, output_wav, log_cb=print):
     df_state = None
     try:
         try:
+            from modules.ai_runtime import torch
             from df.enhance import enhance, init_df
         except ImportError:
             log_cb("[DeepFilterNet3] Installing deepfilternet...")
@@ -642,7 +649,6 @@ def separate_sources(audio_path, output_dir, log_cb=print):
         sys.executable, "-m", "demucs.separate",
         "-n", "htdemucs",
         "--two-stems", "vocals",
-        "-d", DEVICE,
         "-j", "1",
         "-o", output_dir,
         audio_path

@@ -52,75 +52,30 @@ import numpy as np
 import soundfile as sf
 import sounddevice as sd
 import edge_tts
-import torch
-import torch.nn.functional as F
 
 from modules.bootstrap import ensure_tts_dependencies
-ensure_tts_dependencies()
+if os.environ.get("DUBBING_AI_WORKER") != "1":
+    ensure_tts_dependencies()
+else:
+    # Only model workers need ONNX Runtime and its native libraries.
+    try:
+        import onnxruntime as ort
+        _orig_ort_init = ort.InferenceSession.__init__
+        def _safe_ort_init(self, *args, **kwargs):
+            sess_opt = kwargs.get("sess_options", None)
+            if sess_opt is None:
+                sess_opt = ort.SessionOptions()
+            # Disable aggressive spin-loop (prevents idle threads from consuming 89-100% CPU)
+            sess_opt.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            sess_opt.intra_op_num_threads = min(4, os.cpu_count() or 4)
+            sess_opt.inter_op_num_threads = 1
+            sess_opt.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            kwargs["sess_options"] = sess_opt
+            return _orig_ort_init(self, *args, **kwargs)
+        ort.InferenceSession.__init__ = _safe_ort_init
+    except Exception:
+        pass
 
-# Patch pre ONNX Runtime na elimináciu spin-loopu v pozadí
-try:
-    import onnxruntime as ort
-    _orig_ort_init = ort.InferenceSession.__init__
-    def _safe_ort_init(self, *args, **kwargs):
-        sess_opt = kwargs.get("sess_options", None)
-        if sess_opt is None:
-            sess_opt = ort.SessionOptions()
-        # Disable aggressive spin-loop (prevents idle threads from consuming 89-100% CPU)
-        sess_opt.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        sess_opt.intra_op_num_threads = min(4, os.cpu_count() or 4)
-        sess_opt.inter_op_num_threads = 1
-        sess_opt.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        kwargs["sess_options"] = sess_opt
-        return _orig_ort_init(self, *args, **kwargs)
-    ort.InferenceSession.__init__ = _safe_ort_init
-except Exception:
-    pass
-
-# Attempt to import Supertonic TTS
-try:
-    from supertonic import TTS as SupertonicTTS
-except ImportError:
-    SupertonicTTS = None
-
-# Restrict PyTorch threads for CPU efficiency
-if torch.get_num_threads() > 4:
-    torch.set_num_threads(4)
-
-# Safe PyTorch padding fix for CUDA
-_original_torch_pad = F.pad
-def _safe_torch_pad(input, pad, mode='constant', value=0.0):
-    if mode in ('reflect', 'replicate', 'circular') and input.dim() <= 2:
-        if input.dim() == 1:
-            x = input.unsqueeze(0).unsqueeze(0)
-            res = _original_torch_pad(x, pad, mode=mode, value=value)
-            return res.squeeze(0).squeeze(0)
-        elif input.dim() == 2:
-            x = input.unsqueeze(1)
-            res = _original_torch_pad(x, pad, mode=mode, value=value)
-            return res.squeeze(1)
-    return _original_torch_pad(input, pad, mode=mode, value=value)
-
-F.pad = _safe_torch_pad
-torch.nn.functional.pad = _safe_torch_pad
-
-# Compatibility fix for XTTS / Transformers (isin_mps_friendly)
-try:
-    import transformers.pytorch_utils
-    if not hasattr(transformers.pytorch_utils, "isin_mps_friendly"):
-        transformers.pytorch_utils.isin_mps_friendly = torch.isin
-except Exception:
-    pass
-
-# Fix pre PyTorch 2.6+ weights_only
-_orig_torch_load = torch.load
-def _safe_torch_load(*args, **kwargs):
-    if 'weights_only' not in kwargs:
-        kwargs['weights_only'] = False
-    return _orig_torch_load(*args, **kwargs)
-torch.load = _safe_torch_load
-
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SAMPLE_RATE = 24000
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VOICES_DIR = os.path.join(SCRIPT_DIR, "voices")

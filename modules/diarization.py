@@ -1,9 +1,10 @@
+from bisect import bisect_left
 from modules.config import *
 from modules.audio_utils import (
     run_cmd, trim_audio_silence, estimate_pitch_f0, clear_vram,
-    scan_voices_directory, extract_audio_from_video, separate_sources,
-    get_cached_tts_files
+    scan_voices_directory, extract_audio_from_video, separate_sources
 )
+from modules.dialogue_detection import dialogue_samples, identify, local_onnx, unit
 
 # ==============================================================================
 # 3. SPEAKER DIARIZATION & AUTOMATIC VOICE ASSIGNMENT
@@ -11,16 +12,12 @@ from modules.audio_utils import (
 
 class OfflineSpeakerEncoder:
     def __init__(self, log_cb=print):
+        from modules.ai_runtime import DEVICE
         self.backend = None
         self.encoder = None
         try:
             import onnxruntime as ort
-            files = get_cached_tts_files(
-                "onnx-community/wespeaker-voxceleb-resnet34-LM",
-                ("onnx/model.onnx",),
-                log_cb=log_cb,
-            )
-            model_path = str(files["onnx/model.onnx"])
+            model_path = local_onnx("onnx-community/wespeaker-voxceleb-resnet34-LM")
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if DEVICE == "cuda" else ["CPUExecutionProvider"]
             try:
                 self.encoder = ort.InferenceSession(model_path, providers=providers)
@@ -32,7 +29,9 @@ class OfflineSpeakerEncoder:
             try:
                 from speechbrain.inference.speaker import EncoderClassifier
                 log_cb("[Diarization] Loading offline SpeechBrain ECAPA-TDNN model...")
-                self.encoder = EncoderClassifier.from_hparams(source="speechbrain/spkrec-ecapa-voxceleb", run_opts={"device": DEVICE})
+                from huggingface_hub import snapshot_download
+                source = snapshot_download("speechbrain/spkrec-ecapa-voxceleb", local_files_only=True)
+                self.encoder = EncoderClassifier.from_hparams(source=source, run_opts={"device": DEVICE})
                 self.backend = "speechbrain"
             except Exception:
                 try:
@@ -45,6 +44,7 @@ class OfflineSpeakerEncoder:
                     self.backend = "fallback"
 
     def embed_utterance(self, wav_data, sr=SAMPLE_RATE):
+        from modules.ai_runtime import DEVICE, torch
         if self.backend == "wespeaker_onnx":
             import torchaudio
             wav_16k = _resample_mono_16k(wav_data, sr)
@@ -388,6 +388,7 @@ def extract_speech_with_vad(audio_chunk, sr, vad_model=None, threshold=0.45):
         return trimmed, 16000, 0.5
 
     try:
+        from modules.ai_runtime import torch
         from silero_vad import get_speech_timestamps
         timestamps = get_speech_timestamps(
             torch.from_numpy(wav_16k),
@@ -420,11 +421,9 @@ def extract_speech_with_vad(audio_chunk, sr, vad_model=None, threshold=0.45):
                 speech_ratio = float(len(speech_16k)) / float(max(1, len(wav_16k)))
                 if len(speech_16k) >= int(16000 * 0.15):
                     return speech_16k, 16000, speech_ratio
-        trimmed = trim_audio_silence(wav_16k, 16000)
-        return trimmed, 16000, 0.0
+        return wav_16k[:0], 16000, 0.0
     except Exception:
-        trimmed = trim_audio_silence(wav_16k, 16000)
-        return trimmed, 16000, 0.5
+        return wav_16k[:0], 16000, 0.0
 
 
 def classify_segments_gender_neural_batched(chunks_16k, log_cb=print, batch_size=16):
@@ -441,10 +440,11 @@ def classify_segments_gender_neural_batched(chunks_16k, log_cb=print, batch_size
     feature_extractor = None
     model = None
     try:
+        from modules.ai_runtime import DEVICE, torch
         from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
         log_cb(f"[Gender] Running batched neural gender pre-classification on {len(chunks_16k)} segments...")
-        feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, trust_remote_code=False)
-        model = AutoModelForAudioClassification.from_pretrained(model_id, trust_remote_code=False)
+        feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, trust_remote_code=False, local_files_only=True)
+        model = AutoModelForAudioClassification.from_pretrained(model_id, trust_remote_code=False, local_files_only=True)
 
         use_fp16 = ("cuda" in str(DEVICE).lower())
         if use_fp16:
@@ -520,288 +520,6 @@ def classify_segments_gender_neural_batched(chunks_16k, log_cb=print, batch_size
         clear_vram()
 
 
-def _build_contextual_embed_chunks(raw_chunks_16k, clean_durations, valid_indices, segments, max_gap=0.40, max_sec=3.0):
-    """
-    Concatenates adjacent short same-gender utterances (without dialogue dashes)
-    to produce longer, more stable audio slices for speaker embedding extraction.
-    """
-    max_samples = int(16000 * max_sec)
-    gap_pad = np.zeros(int(16000 * 0.05), dtype=np.float32)
-    embed_chunks = []
-    n_valid = len(raw_chunks_16k)
-
-    def _starts_with_dash(seg_obj):
-        txt = str(seg_obj.get("text", "") or "").lstrip()
-        return txt.startswith("-") or txt.startswith("–")
-
-    for pos in range(n_valid):
-        base_chunk = raw_chunks_16k[pos]
-        if clean_durations[pos] >= 1.0:
-            embed_chunks.append(base_chunk)
-            continue
-
-        val_idx = valid_indices[pos]
-        curr_seg = segments[val_idx]
-        curr_gender = curr_seg.get("seg_gender")
-        parts = [base_chunk]
-        total_len = len(base_chunk)
-
-        if pos > 0 and not _starts_with_dash(curr_seg):
-            prev_idx = valid_indices[pos - 1]
-            if prev_idx == val_idx - 1:
-                prev_seg = segments[prev_idx]
-                gap = float(curr_seg["start"]) - float(prev_seg["end"])
-                prev_gender = prev_seg.get("seg_gender")
-                if gap <= max_gap and (curr_gender is None or prev_gender is None or curr_gender == prev_gender):
-                    prev_chunk = raw_chunks_16k[pos - 1]
-                    if total_len + len(gap_pad) + len(prev_chunk) <= max_samples:
-                        parts.insert(0, gap_pad)
-                        parts.insert(0, prev_chunk)
-                        total_len += len(gap_pad) + len(prev_chunk)
-
-        if pos + 1 < n_valid:
-            nxt_idx = valid_indices[pos + 1]
-            if nxt_idx == val_idx + 1:
-                nxt_seg = segments[nxt_idx]
-                if not _starts_with_dash(nxt_seg):
-                    gap = float(nxt_seg["start"]) - float(curr_seg["end"])
-                    nxt_gender = nxt_seg.get("seg_gender")
-                    if gap <= max_gap and (curr_gender is None or nxt_gender is None or curr_gender == nxt_gender):
-                        nxt_chunk = raw_chunks_16k[pos + 1]
-                        if total_len + len(gap_pad) + len(nxt_chunk) <= max_samples:
-                            parts.append(gap_pad)
-                            parts.append(nxt_chunk)
-
-        embed_chunks.append(np.concatenate(parts).astype(np.float32) if len(parts) > 1 else base_chunk)
-
-    return embed_chunks
-
-
-def _center_and_normalize_features(features_list):
-    """
-    L2-normalizes speaker embeddings and gently subtracts 30% of the episode mean
-    (when >= 6 segments) to reduce shared acoustics without collapsing unbalanced casts.
-    """
-    if not features_list:
-        return []
-    arr = np.array(features_list, dtype=np.float32)
-    norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    arr = arr / np.maximum(norms, 1e-8)
-    if len(arr) >= 6:
-        mean_vec = np.mean(arr, axis=0, keepdims=True)
-        arr = arr - 0.30 * mean_vec
-        norms2 = np.linalg.norm(arr, axis=1, keepdims=True)
-        arr = arr / np.maximum(norms2, 1e-8)
-    return [arr[i] for i in range(len(arr))]
-
-
-def _cluster_gender_partition(
-    positions, features, clean_durations, speech_ratios, valid_indices, segments,
-    gender_label, max_k=6, distance_threshold=0.52
-):
-    """
-    Runs clean-first AgglomerativeClustering within a single gender partition.
-    Returns list of cluster dicts: {'gender', 'members', 'centroid', 'duration'}.
-    """
-    if not positions:
-        return []
-
-    if len(positions) == 1:
-        pos = positions[0]
-        feat = features[pos]
-        norm_feat = feat / (np.linalg.norm(feat) + 1e-8)
-        seg = segments[valid_indices[pos]]
-        return [{
-            "gender": gender_label,
-            "members": [pos],
-            "centroid": norm_feat,
-            "duration": max(0.0, float(seg["end"]) - float(seg["start"])),
-        }]
-
-    from sklearn.cluster import AgglomerativeClustering
-    clean_positions = [
-        p for p in positions
-        if clean_durations[p] >= 1.2 and speech_ratios[p] >= 0.35
-    ]
-    if len(clean_positions) < 2:
-        clean_positions = [
-            p for p in positions
-            if clean_durations[p] >= 0.6 and speech_ratios[p] >= 0.20
-        ]
-    if len(clean_positions) < 2:
-        clean_positions = list(positions)
-
-    clean_set = set(clean_positions)
-    secondary_positions = [p for p in positions if p not in clean_set]
-
-    clean_features = np.array([features[p] for p in clean_positions])
-    clean_norms = np.linalg.norm(clean_features, axis=1, keepdims=True)
-    clean_features = clean_features / np.maximum(clean_norms, 1e-8)
-
-    clustering = AgglomerativeClustering(
-        n_clusters=None,
-        distance_threshold=distance_threshold,
-        metric="cosine",
-        linkage="average",
-    )
-    labels = clustering.fit_predict(clean_features)
-
-    clusters_by_id = {}
-    for lab, pos in zip(labels, clean_positions):
-        if lab not in clusters_by_id:
-            clusters_by_id[lab] = {
-                "gender": gender_label,
-                "members": [],
-                "duration": 0.0,
-            }
-        clusters_by_id[lab]["members"].append(pos)
-        seg = segments[valid_indices[pos]]
-        clusters_by_id[lab]["duration"] += max(0.0, float(seg["end"]) - float(seg["start"]))
-
-    for c_info in clusters_by_id.values():
-        vecs = np.array([features[p] / (np.linalg.norm(features[p]) + 1e-8) for p in c_info["members"]])
-        c_vec = np.mean(vecs, axis=0)
-        c_info["centroid"] = c_vec / (np.linalg.norm(c_vec) + 1e-8)
-
-    cluster_list = list(clusters_by_id.values())
-    for pos in secondary_positions:
-        feat = features[pos]
-        feat_norm = feat / (np.linalg.norm(feat) + 1e-8)
-        best_c = max(cluster_list, key=lambda c: float(np.dot(feat_norm, c["centroid"])))
-        best_c["members"].append(pos)
-        seg = segments[valid_indices[pos]]
-        best_c["duration"] += max(0.0, float(seg["end"]) - float(seg["start"]))
-
-    return cluster_list
-
-
-def _merge_similar_clusters(clusters, raw_features, centered_features=None, merge_threshold=0.72):
-    """
-    Iteratively merges same-gender clusters whose raw centroid cosine similarity >= merge_threshold.
-    Keeps cluster['centroid'] updated in centered_features space for subsequent assignments.
-    """
-    if len(clusters) <= 1:
-        return list(clusters)
-
-    cent_feats = centered_features if centered_features is not None else raw_features
-
-    def _mean_norm(feats, members):
-        vecs = np.array([feats[p] / (np.linalg.norm(feats[p]) + 1e-8) for p in members])
-        c_vec = np.mean(vecs, axis=0)
-        return c_vec / (np.linalg.norm(c_vec) + 1e-8)
-
-    merged = [dict(c, members=list(c["members"])) for c in clusters]
-    raw_centroids = [_mean_norm(raw_features, c["members"]) for c in merged]
-
-    while len(merged) > 1:
-        best_pair = None
-        best_sim = merge_threshold
-        for i in range(len(merged)):
-            for j in range(i + 1, len(merged)):
-                if merged[i]["gender"] != merged[j]["gender"]:
-                    continue
-                sim = float(np.dot(raw_centroids[i], raw_centroids[j]))
-                if sim >= best_sim:
-                    best_sim = sim
-                    best_pair = (i, j)
-        if best_pair is None:
-            break
-        i, j = best_pair
-        merged[i]["members"].extend(merged[j]["members"])
-        merged[i]["duration"] += merged[j]["duration"]
-        raw_centroids[i] = _mean_norm(raw_features, merged[i]["members"])
-        merged[i]["centroid"] = _mean_norm(cent_feats, merged[i]["members"])
-        del merged[j]
-        del raw_centroids[j]
-    return merged
-
-
-def classify_speakers_gender_neural(audio_data, sr, speakers, vad_model=None, log_cb=print):
-    """
-    Classifies each detected speaker's gender using a local Wav2Vec2 audio classifier
-    on top 3-5 clean VAD-filtered samples per character, then immediately unloads VRAM.
-    """
-    if not speakers:
-        return
-
-    model_id = "prithivMLmods/Common-Voice-Gender-Detection"
-    feature_extractor = None
-    model = None
-    try:
-        from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
-        log_cb(f"[Gender] Loading neural gender classifier ({model_id})...")
-        feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, trust_remote_code=False)
-        model = AutoModelForAudioClassification.from_pretrained(model_id, trust_remote_code=False)
-        model.to(DEVICE)
-        model.eval()
-
-        id2label = getattr(model.config, "id2label", {}) or {}
-        male_idx = None
-        female_idx = None
-        for k, v in id2label.items():
-            lbl = str(v).strip().lower()
-            if "female" in lbl or lbl in ("f", "woman"):
-                female_idx = int(k)
-            elif "male" in lbl or lbl in ("m", "man"):
-                male_idx = int(k)
-
-        if male_idx is None or female_idx is None:
-            log_cb(f"[Gender] Unexpected model labels {id2label}; falling back to F0.")
-            return
-
-        max_samples = int(16000 * 6.0)
-        for spk_id, spk_info in speakers.items():
-            segs = spk_info.get("segments", [])
-            if not segs:
-                continue
-
-            preferred = [s for s in segs if 0.5 <= (float(s["end"]) - float(s["start"])) <= 8.0]
-            pool = preferred if preferred else segs
-            pool = sorted(
-                pool,
-                key=lambda s: (float(s.get("speech_ratio", 0.0)), min(float(s["end"]) - float(s["start"]), 6.0)),
-                reverse=True,
-            )[:5]
-
-            female_probs = []
-            male_probs = []
-            for seg in pool:
-                s_idx = max(0, int(float(seg["start"]) * sr))
-                e_idx = min(len(audio_data), int(float(seg["end"]) * sr))
-                if e_idx <= s_idx:
-                    continue
-                clean_16k, _, _ = extract_speech_with_vad(audio_data[s_idx:e_idx], sr, vad_model=vad_model)
-                if len(clean_16k) < int(16000 * 0.25):
-                    continue
-                clip = clean_16k[:max_samples]
-                inputs = feature_extractor(clip, sampling_rate=16000, return_tensors="pt", padding=True)
-                inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
-                with torch.no_grad():
-                    logits = model(**inputs).logits
-                    probs = torch.nn.functional.softmax(logits, dim=-1).squeeze(0).detach().cpu().numpy()
-                del inputs, logits
-                female_probs.append(float(probs[female_idx]))
-                male_probs.append(float(probs[male_idx]))
-
-            if female_probs and male_probs:
-                avg_f = float(np.mean(female_probs))
-                avg_m = float(np.mean(male_probs))
-                if avg_f >= avg_m:
-                    spk_info["neural_gender"] = "female"
-                    spk_info["neural_gender_prob"] = avg_f
-                else:
-                    spk_info["neural_gender"] = "male"
-                    spk_info["neural_gender_prob"] = avg_m
-    except Exception as e:
-        log_cb(f"[Gender] Neural gender classifier skipped ({e}); using F0 fallback.")
-    finally:
-        if model is not None:
-            del model
-        if feature_extractor is not None:
-            del feature_extractor
-        clear_vram()
-
-
 def assign_supertonic_voices_to_speakers(speakers, profile="asia"):
     """
     Assigns Supertonic voices (M1-M5 / F1-F5) strictly according to character gender and speaking duration:
@@ -825,7 +543,8 @@ def assign_supertonic_voices_to_speakers(speakers, profile="asia"):
 
     for spk_id, spk_info in speakers.items():
         f0 = spk_info.get("avg_f0", 140.0)
-        dur = spk_info.get("total_duration", 0.0)
+        dur = sum(s.get("speech_seconds", 0.) for s in spk_info.get("segments", [])
+                  if s.get("voice_reference")) or spk_info.get("total_duration", 0.0)
         neural_gender = spk_info.get("neural_gender")
         neural_prob = float(spk_info.get("neural_gender_prob", 0.0) or 0.0)
 
@@ -871,312 +590,69 @@ def assign_supertonic_voices_to_speakers(speakers, profile="asia"):
 
 
 def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, profile="asia", similarity_threshold=0.50, active_profiles=None):
-    log_cb(f"[Diarization] Starting character analysis (Priority: speech duration, max {max_speakers} characters)...")
-    
-    audio_data, sr = sf.read(audio_path)
-    if len(audio_data.shape) > 1:
-        audio_data = np.mean(audio_data, axis=1)
-
-    vad_model = load_silero_vad_model(log_cb=log_cb)
-
-    # Stage 1 (CPU): Silero VAD slicing with overlap clamping
-    valid_indices = []
-    pitches = []
-    speech_ratios = []
-    clean_durations = []
-    raw_chunks_16k = []
-
+    """Identify characters from solo dialogue, keeping original subtitle times and text."""
+    limit = max(1, int(max_speakers))
+    log_cb(f"[Diarization] Analyzing subtitle dialogue for up to {limit} automatic voices.")
     for seg in segments:
-        seg["speaker"] = None
-        seg["f0"] = 140.0
-        seg["seg_gender"] = None
-        seg["seg_female_prob"] = 0.5
+        seg.update(speaker=None, f0=140.0, seg_gender=None, seg_female_prob=.5,
+                   voice_reference=False, speech_ratio=0., speech_seconds=0.,
+                   verified_words=0, word_confidence=0., speaker_uncertain=False,
+                   detected_identity=None)
+        seg.pop("assigned_voice", None)
+    if not segments:
+        return segments, {}
 
-    for idx, seg in enumerate(segments):
-        s_time = float(seg["start"])
-        e_time = float(seg["end"])
-        if idx > 0:
-            prev_end = float(segments[idx - 1]["end"])
-            if prev_end > s_time:
-                mid_s = 0.5 * (prev_end + s_time)
-                if e_time - mid_s >= 0.20:
-                    s_time = mid_s
-        if idx + 1 < len(segments):
-            next_start = float(segments[idx + 1]["start"])
-            if next_start < e_time:
-                mid_e = 0.5 * (next_start + e_time)
-                if mid_e - s_time >= 0.20:
-                    e_time = mid_e
+    vad = load_silero_vad_model(log_cb=log_cb)
+    samples = dialogue_samples(audio_path, segments, vad, extract_speech_with_vad,
+                               _resample_mono_16k, log_cb)
+    del vad
+    genders = classify_segments_gender_neural_batched(
+        [s["clip"] for s in samples], log_cb=log_cb, batch_size=4)
+    usable = []
+    if samples:
+        encoder = OfflineSpeakerEncoder(log_cb=log_cb)
+        if active_profiles is None and encoder.backend != "fallback":
+            active_profiles = load_active_speaker_profiles(encoder, log_cb=log_cb)
+        failures = 0
+        for sample, (gender, probability) in zip(samples, genders):
+            clip = sample.pop("clip")
+            line = segments[sample["index"]]
+            pitch = float(estimate_pitch_f0(clip, sr=16000))
+            line.update(f0=pitch, seg_gender=gender, seg_female_prob=float(probability))
+            if encoder.backend == "fallback":
+                continue
+            try:
+                vector = np.asarray(encoder.embed_utterance(clip, sr=16000)).ravel()
+                if not np.isfinite(vector).all() or np.linalg.norm(vector) < 1e-8:
+                    raise ValueError("Invalid speaker embedding")
+            except Exception as exc:
+                failures += 1
+                if failures == 1:
+                    log_cb(f"[Diarization] Cannot encode dialogue ({exc}).")
+                continue
+            sample.update(vector=unit(vector), female=float(probability))
+            usable.append(sample)
+        if failures:
+            log_cb(f"[Diarization] Failed to encode {failures} dialogue samples.")
+        del encoder
+        clear_vram()
+    matched_profile_map = identify(usable, segments, limit, active_profiles or [],
+                                   similarity_threshold, log_cb)
 
-        dur = e_time - s_time
-        if dur < 0.18:
-            continue
-
-        s_samp = max(0, int(s_time * sr))
-        e_samp = min(len(audio_data), int(e_time * sr))
-        raw_chunk = audio_data[s_samp:e_samp].astype(np.float32)
-        chunk, chunk_sr, speech_ratio = extract_speech_with_vad(raw_chunk, sr, vad_model=vad_model)
-        seg["speech_ratio"] = speech_ratio
-
-        if len(chunk) < int(chunk_sr * 0.15):
-            continue
-
-        pitches.append(estimate_pitch_f0(chunk, sr=chunk_sr))
-        speech_ratios.append(speech_ratio)
-        clean_durations.append(len(chunk) / float(chunk_sr))
-        raw_chunks_16k.append(chunk)
-        valid_indices.append(idx)
-
-    # Stage 2 (GPU/CPU): Batched neural gender pre-classification
-    seg_genders = classify_segments_gender_neural_batched(raw_chunks_16k, log_cb=log_cb, batch_size=16)
-    for pos, val_idx in enumerate(valid_indices):
-        g_lbl, f_prob = seg_genders[pos]
-        segments[val_idx]["seg_gender"] = g_lbl
-        segments[val_idx]["seg_female_prob"] = f_prob
-
-    # Stage 3 (CPU): Contextual merging of short adjacent same-gender utterances
-    embed_chunks_16k = _build_contextual_embed_chunks(
-        raw_chunks_16k, clean_durations, valid_indices, segments, max_gap=0.40, max_sec=3.0
-    )
-    del raw_chunks_16k
-
-    # Stage 4 (GPU/CPU): Speaker embeddings + Known Voice Profiles
-    encoder = OfflineSpeakerEncoder(log_cb=log_cb)
-    if encoder.backend == "fallback":
-        del embed_chunks_16k
-        for seg in segments:
-            seg["speaker"] = "Speaker_01"
-            seg["f0"] = 140.0
-        spks = build_speakers_dict(segments)
-        assign_supertonic_voices_to_speakers(spks, profile=profile)
-        if vad_model is not None:
-            del vad_model
-        return segments, spks
-
-    if active_profiles is None:
-        active_profiles = load_active_speaker_profiles(encoder, log_cb=log_cb)
-
-    if active_profiles:
-        log_cb(f"[Profiles] Loaded {len(active_profiles)} active voice profile(s) (threshold={similarity_threshold:.2f}).")
-
-    features = []
-    kept_valid_indices = []
-    kept_pitches = []
-    kept_speech_ratios = []
-    kept_clean_durations = []
-
-    for pos, chunk in enumerate(embed_chunks_16k):
-        try:
-            emb = encoder.embed_utterance(chunk, sr=16000)
-            features.append(emb)
-            kept_valid_indices.append(valid_indices[pos])
-            kept_pitches.append(pitches[pos])
-            kept_speech_ratios.append(speech_ratios[pos])
-            kept_clean_durations.append(clean_durations[pos])
-            if len(features) % 50 == 0:
-                clear_vram()
-        except Exception:
-            continue
-
-    del embed_chunks_16k, encoder
-    clear_vram()
-
-    valid_indices = kept_valid_indices
-    pitches = kept_pitches
-    speech_ratios = kept_speech_ratios
-    clean_durations = kept_clean_durations
-
-    # Stage 5 (CPU): Profile matching, mean centering, spectral clustering & centroid merging
-    matched_profile_map = {}
-    unmatched_positions = []
-    profile_hit_counts = {}
-
-    for pos, val_idx in enumerate(valid_indices):
-        feat = features[pos]
-        feat_norm = feat / (np.linalg.norm(feat) + 1e-8)
-        best_prof = None
-        best_sim = -1.0
-
-        if active_profiles:
-            for prof in active_profiles:
-                sim = float(np.dot(feat_norm, prof["embedding"]))
-                if sim > best_sim:
-                    best_sim = sim
-                    best_prof = prof
-
-        if best_prof is not None and best_sim >= similarity_threshold:
-            pname = best_prof["name"]
-            segments[val_idx]["speaker"] = pname
-            segments[val_idx]["f0"] = pitches[pos]
-            segments[val_idx]["assigned_voice"] = best_prof["voice"]
-            matched_profile_map[pname] = best_prof
-            profile_hit_counts[pname] = profile_hit_counts.get(pname, 0) + 1
-        else:
-            unmatched_positions.append(pos)
-
-    if profile_hit_counts:
-        summary = ", ".join(f"{k}: {v} lines" for k, v in sorted(profile_hit_counts.items()))
-        log_cb(f"[Profiles] Matched lines -> {summary}")
-
-    if len(unmatched_positions) > 1:
-        centered_features = _center_and_normalize_features(features)
-
-        male_pos = []
-        female_pos = []
-        ambig_pos = []
-        for pos in unmatched_positions:
-            val_idx = valid_indices[pos]
-            g_lbl = segments[val_idx]["seg_gender"]
-            f_prob = float(segments[val_idx]["seg_female_prob"])
-            if g_lbl is not None and f_prob <= 0.25:
-                male_pos.append(pos)
-            elif g_lbl is not None and f_prob >= 0.75:
-                female_pos.append(pos)
+    # Lines without speech evidence never train a profile or create another voice.
+    known = sorted((float(s["start"]), i) for i, s in enumerate(segments) if s["speaker"])
+    for seg in segments:
+        if seg["speaker"] is None:
+            pos = bisect_left(known, (float(seg["start"]), -1))
+            nearby = known[max(0, pos-1):pos+1]
+            if nearby:
+                _, index = min(nearby, key=lambda x: abs(x[0] - float(seg["start"])))
+                seg["speaker"] = segments[index]["speaker"]
             else:
-                ambig_pos.append(pos)
-
-        male_clusters = _cluster_gender_partition(
-            male_pos, centered_features, clean_durations, speech_ratios, valid_indices, segments,
-            gender_label="male", max_k=max_speakers, distance_threshold=0.52
-        )
-        female_clusters = _cluster_gender_partition(
-            female_pos, centered_features, clean_durations, speech_ratios, valid_indices, segments,
-            gender_label="female", max_k=max_speakers, distance_threshold=0.52
-        )
-
-        male_clusters = _merge_similar_clusters(male_clusters, features, centered_features, merge_threshold=0.72)
-        female_clusters = _merge_similar_clusters(female_clusters, features, centered_features, merge_threshold=0.72)
-
-        if not male_clusters and not female_clusters:
-            all_clusters = _cluster_gender_partition(
-                ambig_pos, centered_features, clean_durations, speech_ratios, valid_indices, segments,
-                gender_label="unknown", max_k=max_speakers, distance_threshold=0.52
-            )
-            all_clusters = _merge_similar_clusters(all_clusters, features, centered_features, merge_threshold=0.72)
-            ambig_pos = []
-        else:
-            all_clusters = male_clusters + female_clusters
-
-        # Profile centroid back-matching: absorb clusters whose raw centroid matches a Known Voice Profile
-        if active_profiles and all_clusters:
-            back_thresh = max(0.40, float(similarity_threshold) - 0.05)
-            remaining_clusters = []
-            for c_info in all_clusters:
-                raw_vecs = np.array([
-                    features[p] / (np.linalg.norm(features[p]) + 1e-8)
-                    for p in c_info["members"]
-                ])
-                raw_centroid = np.mean(raw_vecs, axis=0)
-                raw_centroid = raw_centroid / (np.linalg.norm(raw_centroid) + 1e-8)
-                best_prof = None
-                best_sim = -1.0
-                for prof in active_profiles:
-                    sim = float(np.dot(raw_centroid, prof["embedding"]))
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_prof = prof
-                if best_prof is not None and best_sim >= back_thresh:
-                    pname = best_prof["name"]
-                    matched_profile_map[pname] = best_prof
-                    for pos in c_info["members"]:
-                        val_idx = valid_indices[pos]
-                        segments[val_idx]["speaker"] = pname
-                        segments[val_idx]["f0"] = pitches[pos]
-                        segments[val_idx]["assigned_voice"] = best_prof["voice"]
-                    log_cb(f"[Profiles] Cluster ({len(c_info['members'])} lines, sim={best_sim:.2f}) absorbed into profile '{pname}'.")
-                else:
-                    remaining_clusters.append(c_info)
-            male_clusters = [c for c in remaining_clusters if c["gender"] == "male"]
-            female_clusters = [c for c in remaining_clusters if c["gender"] == "female"]
-            all_clusters = remaining_clusters
-
-        if all_clusters:
-            male_clusters.sort(key=lambda c: c["duration"], reverse=True)
-            female_clusters.sort(key=lambda c: c["duration"], reverse=True)
-
-            top_clusters = []
-            if male_clusters and female_clusters and max_speakers >= 2:
-                top_clusters.append(male_clusters[0])
-                top_clusters.append(female_clusters[0])
-                remaining = [c for c in (male_clusters[1:] + female_clusters[1:])]
-                remaining.sort(key=lambda c: c["duration"], reverse=True)
-                top_clusters.extend(remaining[:max(0, max_speakers - 2)])
-            else:
-                all_clusters.sort(key=lambda c: c["duration"], reverse=True)
-                top_clusters = all_clusters[:max_speakers]
-
-            top_set = {id(c) for c in top_clusters}
-            overflow_clusters = [c for c in all_clusters if id(c) not in top_set]
-
-            # Reassign overflow clusters strictly within their own gender partition when possible
-            for ov in overflow_clusters:
-                same_gender_targets = [c for c in top_clusters if c["gender"] == ov["gender"]]
-                targets = same_gender_targets if same_gender_targets else top_clusters
-                for pos in ov["members"]:
-                    feat_norm = centered_features[pos]
-                    best_c = max(targets, key=lambda c: float(np.dot(feat_norm, c["centroid"])))
-                    best_c["members"].append(pos)
-                    seg = segments[valid_indices[pos]]
-                    best_c["duration"] += max(0.0, float(seg["end"]) - float(seg["start"]))
-
-            # Assign ambiguous segments to closest kept centroid across all genders
-            for pos in ambig_pos:
-                feat_norm = centered_features[pos]
-                best_c = max(top_clusters, key=lambda c: float(np.dot(feat_norm, c["centroid"])))
-                best_c["members"].append(pos)
-                seg = segments[valid_indices[pos]]
-                best_c["duration"] += max(0.0, float(seg["end"]) - float(seg["start"]))
-
-            top_clusters.sort(key=lambda c: c["duration"], reverse=True)
-            for rank, c_info in enumerate(top_clusters):
-                spk_name = f"Speaker_{rank + 1:02d}"
-                for pos in c_info["members"]:
-                    val_idx = valid_indices[pos]
-                    segments[val_idx]["speaker"] = spk_name
-                    segments[val_idx]["f0"] = pitches[pos]
-        elif ambig_pos:
-            for pos in ambig_pos:
-                val_idx = valid_indices[pos]
-                segments[val_idx]["speaker"] = "Speaker_01"
-                segments[val_idx]["f0"] = pitches[pos]
-    elif len(unmatched_positions) == 1:
-        val_idx = valid_indices[unmatched_positions[0]]
-        segments[val_idx]["speaker"] = "Speaker_01"
-        segments[val_idx]["f0"] = pitches[unmatched_positions[0]]
-
-    # 3. Gender-aware contextual fallback: assign short/unembedded lines to nearest neighbor
-    assigned_indices = [i for i, seg in enumerate(segments) if seg.get("speaker") is not None]
-    for idx, seg in enumerate(segments):
-        if seg["speaker"] is not None:
-            continue
-        if assigned_indices:
-            seg_mid = 0.5 * (float(seg["start"]) + float(seg["end"]))
-            seg_g = seg.get("seg_gender")
-            pool = assigned_indices
-            if seg_g is not None:
-                same_g_pool = [j for j in assigned_indices if segments[j].get("seg_gender") == seg_g]
-                if same_g_pool:
-                    pool = same_g_pool
-            best_neighbor_idx = min(
-                pool,
-                key=lambda j: (
-                    max(0.0, float(segments[j]["start"]) - float(seg["end"]), float(seg["start"]) - float(segments[j]["end"])),
-                    abs(0.5 * (float(segments[j]["start"]) + float(segments[j]["end"])) - seg_mid),
-                ),
-            )
-            neighbor = segments[best_neighbor_idx]
-            seg["speaker"] = neighbor["speaker"]
-            seg["f0"] = neighbor.get("f0", 140.0)
-            if neighbor.get("assigned_voice"):
-                seg["assigned_voice"] = neighbor["assigned_voice"]
-        else:
-            seg["speaker"] = "Speaker_01"
-            seg["f0"] = 120.0
-            seg["assigned_voice"] = "⚡ Supertonic [M1]"
+                seg["speaker"] = "Speaker_01"
+            seg["speaker_uncertain"] = True
 
     speakers = build_speakers_dict(segments)
-
-    # Lock profile-matched speakers before assigning Supertonic defaults to remaining characters
     voices_dict = scan_voices_directory()
     for pname, prof in matched_profile_map.items():
         if pname in speakers:
@@ -1196,38 +672,21 @@ def diarize_segments_direct(audio_path, segments, max_speakers=6, log_cb=print, 
             for seg in spk_info.get("segments", []):
                 seg["assigned_voice"] = v_str
 
-    missing_gender_speakers = {}
-    for spk_id, spk_info in speakers.items():
-        weighted_sum = 0.0
-        total_w = 0.0
-        for s in spk_info.get("segments", []):
-            if s.get("seg_gender") is not None:
-                dur = max(0.1, float(s["end"]) - float(s["start"]))
-                sr_w = max(0.1, float(s.get("speech_ratio", 0.5)))
-                w = dur * sr_w
-                weighted_sum += w * float(s.get("seg_female_prob", 0.5))
-                total_w += w
-        if total_w > 0.0:
-            avg_f = weighted_sum / total_w
-            if avg_f >= 0.5:
-                spk_info["neural_gender"] = "female"
-                spk_info["neural_gender_prob"] = float(avg_f)
-            else:
-                spk_info["neural_gender"] = "male"
-                spk_info["neural_gender_prob"] = float(1.0 - avg_f)
-        else:
-            missing_gender_speakers[spk_id] = spk_info
-
-    if missing_gender_speakers:
-        classify_speakers_gender_neural(audio_data, sr, missing_gender_speakers, vad_model=vad_model, log_cb=log_cb)
-    if vad_model is not None:
-        del vad_model
+    for info in speakers.values():
+        refs = [s for s in info["segments"] if s["voice_reference"] and s["seg_gender"]]
+        if refs:
+            # Combine independent clean turns. Limit the influence of a single long line.
+            values = [s["seg_female_prob"] for s in refs]
+            weights = [min(3., s["speech_seconds"]) for s in refs]
+            probability = float(.7 * np.median(values) + .3 * np.average(values, weights=weights))
+            info["neural_gender"] = "female" if probability >= .5 else "male"
+            info["neural_gender_prob"] = max(probability, 1. - probability)
 
     assign_supertonic_voices_to_speakers(speakers, profile=profile)
 
     for spk_id, info in sorted(speakers.items(), key=lambda x: x[1]["total_duration"], reverse=True):
         f0_val = info.get("avg_f0", 140.0)
-        gender_str = "Female 👩" if info.get("is_female") else "Male 👨"
+        gender_str = "Female" if info.get("is_female") else "Male"
         conf = info.get("gender_confidence", "")
         tag = f"Profile ({info.get('assigned_voice')})" if info.get("is_profile") else f"Supertonic: {info.get('supertonic_voice')}"
         log_cb(f"[Character] {spk_id}: {gender_str} ({conf}) | F0={f0_val:.0f}Hz | Duration: {info['total_duration']:.1f}s | {tag}")
@@ -1267,11 +726,8 @@ def build_speakers_dict(segments, existing_speakers=None):
         speakers[spk]["total_duration"] += dur
 
     for spk_id, spk_info in speakers.items():
-        clean_pitches = [
-            s["f0"] for s in spk_info["segments"]
-            if "f0" in s and 65.0 < s["f0"] < 350.0 and float(s.get("speech_ratio", 0.5)) >= 0.35
-        ]
-        pitches = clean_pitches or [s["f0"] for s in spk_info["segments"] if "f0" in s and 65.0 < s["f0"] < 350.0]
+        pitches = [s["f0"] for s in spk_info["segments"]
+                   if s.get("voice_reference", True) and 65. < s.get("f0", 0.) < 350.]
         if len(pitches) >= 2:
             arr = np.array(pitches, dtype=np.float32)
             # Robustný medián cez percentil 20-80 (odfiltruje outliere z tónových jazykov)
@@ -1291,49 +747,47 @@ def build_speakers_dict(segments, existing_speakers=None):
     return speakers
 
 def generate_speaker_previews(audio_path, speakers, output_dir):
-    """
-    Extracts representative clean voice samples for each detected character for UI previews.
-    """
-    audio_data, sr = sf.read(audio_path)
-    if len(audio_data.shape) > 1:
-        audio_data = np.mean(audio_data, axis=1)
+    """Read only the short candidate ranges, never the entire film."""
+    from pathlib import Path
 
-    os.makedirs(output_dir, exist_ok=True)
-    all_segs = []
-    for spk_id, spk_info in speakers.items():
-        for s in spk_info["segments"]:
-            all_segs.append((s["start"], s["end"], spk_id, s))
+    if not speakers:
+        return
+    folder = Path(output_dir).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    with sf.SoundFile(audio_path) as source:
+        sr = source.samplerate
 
-    all_segs.sort(key=lambda x: x[0])
+        def read_clip(seg):
+            start = min(len(source), max(0, int(seg["start"] * sr)))
+            stop = min(len(source), int(seg["end"] * sr), start + 8 * sr)
+            if stop <= start:
+                return np.empty(0, dtype=np.float32)
+            source.seek(start)
+            audio = source.read(stop - start, dtype="float32", always_2d=True)
+            return trim_audio_silence(audio.mean(axis=1), sr)
 
-    for spk_id, spk_info in speakers.items():
-        candidates = [s for s in spk_info["segments"] if 2.0 <= (s["end"] - s["start"]) <= 8.0]
-        candidates.sort(key=lambda x: (x["end"] - x["start"]), reverse=True)
-        best_chunk = None
+        for spk_id, info in speakers.items():
+            ordered = sorted(info["segments"], key=lambda s: s["end"] - s["start"], reverse=True)
+            best = None
+            for seg in ordered:
+                if 2.0 <= seg["end"] - seg["start"] <= 8.0:
+                    clip = read_clip(seg)
+                    if len(clip) >= int(sr * 2.5):
+                        best = clip[:7 * sr]
+                        break
+            if best is None and ordered:
+                best = read_clip(ordered[0])
+            if best is None or not len(best):
+                best = np.zeros(3 * sr, dtype=np.float32)
 
-        for seg in candidates:
-            s_samp = max(0, int(seg["start"] * sr))
-            e_samp = min(len(audio_data), int(seg["end"] * sr))
-            clean_c = trim_audio_silence(audio_data[s_samp:e_samp], sr)
-            if len(clean_c) >= int(sr * 2.5):
-                best_chunk = clean_c[:int(sr * 7.0)]
-                break
+            output = (folder / f"{spk_id}_clean_voice.wav").resolve()
+            if output.parent != folder:
+                raise ValueError("Invalid speaker preview path")
+            sf.write(str(output), best, sr)
+            info["preview_file"] = str(output)
+            if not info.get("voice_path"):
+                info["voice_path"] = str(output)
 
-        if best_chunk is None and spk_info["segments"]:
-            sorted_all = sorted(spk_info["segments"], key=lambda x: (x["end"] - x["start"]), reverse=True)
-            seg = sorted_all[0]
-            s_samp = max(0, int(seg["start"] * sr))
-            e_samp = min(len(audio_data), int(seg["end"] * sr))
-            best_chunk = trim_audio_silence(audio_data[s_samp:e_samp], sr)
-
-        if best_chunk is None or len(best_chunk) == 0:
-            best_chunk = np.zeros(int(sr * 3.0), dtype=np.float32)
-
-        out_file = os.path.join(output_dir, f"{spk_id}_clean_voice.wav")
-        sf.write(out_file, best_chunk, sr)
-        spk_info["preview_file"] = out_file
-        if not spk_info.get("voice_path"):
-            spk_info["voice_path"] = out_file
 
 def get_valid_voice_path(spk_id, state):
     speakers = state["data"].get("speakers", {})

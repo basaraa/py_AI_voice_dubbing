@@ -4,8 +4,7 @@ from modules.audio_utils import run_cmd
 
 def load_supertonic_model(log_cb=print):
     """Initializes and returns the local ONNX Supertonic TTS engine."""
-    if SupertonicTTS is None:
-        raise RuntimeError("Knižnica 'supertonic' nie je nainštalovaná! Spustite: pip install supertonic")
+    from supertonic import TTS as SupertonicTTS
     log_cb("[Supertonic] Initializing local ONNX model...")
     model = SupertonicTTS(auto_download=True)
     log_cb("[Supertonic] Supertonic TTS engine is ready.")

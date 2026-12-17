@@ -15,10 +15,13 @@ py_AI_voice_dubbing/
 │
 └── modules/
     ├── bootstrap.py                # Auto-dependency check & installer for TTS engines
+    ├── ai_worker.py                # JSON subprocess jobs for analysis, profiles, previews and synthesis
+    ├── ai_runtime.py               # On-demand PyTorch setup and device selection inside AI jobs
     ├── config.py                   # Hardware/thread limits, device setup, paths, voice rankings
     ├── audio_utils.py              # FFmpeg processing, silence trim, resampling, VRAM, voice catalog
     ├── subtitles.py                # SRT/VTT/ASS parsing, dialogue text extraction, sentence tokenizer
     ├── diarization.py              # Speaker segmentation, F0 pitch/gender analysis, voice matching
+    ├── dialogue_detection.py       # Subtitle windows, offline word/overlap filters, speaker references
     ├── mixer.py                    # Audio mixer, Foley/SFX passthrough, ducking, video muxing
     ├── narration_core.py           # Shared Tab 2 text/subtitle-to-MP3 synthesis core (GUI + CLI)
     ├── multi_file_narration.py     # Backward-compatible re-exporter for tab2_multi_file

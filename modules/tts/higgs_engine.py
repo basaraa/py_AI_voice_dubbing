@@ -8,7 +8,8 @@ from modules.audio_utils import (
     get_cached_tts_files,
     get_or_create_reference_transcription,
 )
-from modules.config import DEVICE, sf, torch
+from modules.config import sf
+from modules.ai_runtime import DEVICE, torch
 
 
 HIGGS_MODEL = "multimodalart/higgs-audio-v3-tts-4b-transformers"
