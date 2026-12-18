@@ -874,6 +874,8 @@ def merge_continuous_subtitles(subtitles, max_gap=0.40, speakers=None):
         # A finite synthesis catalog can give distinct characters the same voice.
         unresolved = any(s.get("speaker_uncertain") and not s.get("detected_identity") for s in (curr, nxt))
         if same_speaker and same_identity and same_voice and not unresolved and -.05 <= gap <= max_gap:
+            if "_sources" in curr:
+                curr["_sources"] = curr["_sources"] + nxt["_sources"]
             curr["end"] = max(curr["end"], nxt["end"])
             curr["text"] = f"{curr['text'].strip()} {nxt['text'].strip()}"
             curr["assigned_voice"] = curr_v

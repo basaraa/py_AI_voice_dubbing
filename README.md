@@ -247,13 +247,25 @@ voice_dub/
    * Progress is shown in the progress bar and real-time log terminal.
    * The finalized dubbed video is exported to `<video>_ai_dub/output/`.
 
+### Tab 1: Redub selected lines
+
+Select subtitle rows with Ctrl or Shift and click **Toggle Redub**. A check in **Redub** queues the row for the next **Generate Dub** or **Batch Dubbing** run. Click again with all selected rows checked to cancel. Ctrl+A still selects all rows.
+
+The project saves each request immediately and clears it after the replacement audio is ready. Existing projects default to no requests. When adjacent rows share one recording, marking any of them regenerates the entire block once. Other valid cached recordings are reused, even for identical dialogue elsewhere.
+
 ### Tab 1: Batch Dubbing
+
+Enable **Check Existing Dubs** next to **Dynamic Characters** to include videos that Batch Dubbing would normally skip. The app checks the active dialogue WAV files and any available raw recordings for silence, unreadable audio and implausibly short speech. It keeps healthy exports and rebuilds missing, outdated or invalid blocks before exporting a repaired video. Keep **Force re-analyze characters** off to reuse saved voices. New and changed videos still follow the normal batch workflow.
+
+The check uses project recordings. It does not transcribe speech or inspect the finished video soundtrack. With **Generate Dub**, the option also checks available raw recordings and the video is exported as usual.
 To dub multiple episodes or clips at once:
 1. Place all your video files and their corresponding `.srt` files in the same folder.
    * Example: `episode_01.mkv` and `episode_01.srt` (or `episode_01.ja.srt`, `episode_01.cs.srt`).
 2. Open the studio, select one of the videos, configure your desired language and voices.
 3. Click **🚀 Batch Dubbing (Folder)**.
 4. The studio iterates through all video pairs automatically, skipping any that are already up to date.
+
+Batch dubbing reuses each project's saved characters, manual voice assignments and source audio track. The current character detection settings apply to new projects. **Force re-analyze characters** replaces the saved assignments for the next run, including every video in a batch. The checkbox resets when the run starts.
 
 ---
 

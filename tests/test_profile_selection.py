@@ -74,6 +74,11 @@ def test_dynamic_profile_voice_survives_synthesis_and_sync():
     assert len(d.merge_continuous_subtitles(same)) == 2
     same[1]["detected_identity"] = same[0]["detected_identity"]
     assert len(d.merge_continuous_subtitles(same)) == 1
+    same[1]["regenerate_dub"] = True
+    resolved = [dict(s, _sources=[s]) for s in same]
+    block, = d.merge_continuous_subtitles(resolved)
+    assert block["_sources"] == same and block["_sources"][1] is same[1]
+    assert len(resolved[0]["_sources"]) == 1
 
 
 def test_fixed_mode_preview_excludes_longer_overflow_even_without_strong_references():
@@ -105,3 +110,58 @@ def test_cache_honors_dynamic_mode_selection_and_profile_changes():
     assert matches_diarization_settings(project, dynamic)
     assert not matches_diarization_settings(project, dict(dynamic, profile_names=["B"]))
     assert not matches_diarization_settings(project, dict(dynamic, profiles={"A": ["M2", "A.wav", 123]}))
+
+
+def test_batch_preserves_manual_assignments_when_a_subtitle_is_inserted():
+    with patch.dict(os.environ, DUBBING_AI_WORKER="1"):
+        from modules.subtitles import has_saved_cast, sync_subtitles_with_disk
+    old = [dict(start=1., end=2., text="Original", speaker="Anna",
+                assigned_voice="Supertonic [F4]", voice_override=True, detected_identity="ID1",
+                regenerate_dub=True, dub_take="first")]
+    speakers = {"Anna": dict(assigned_voice="Supertonic [F1]")}
+    assert has_saved_cast(dict(subtitles=old, speakers=speakers))
+    assert not has_saved_cast(dict(subtitles=[], speakers={}))
+    edited = [dict(start=.15, end=.90, text="Intro"), dict(start=1.04, end=2., text="Translated")]
+    intro, translated = sync_subtitles_with_disk(old, edited, speakers)
+    assert intro["speaker_uncertain"] and not intro.get("voice_override")
+    assert translated["speaker"] == "Anna" and translated["detected_identity"] == "ID1"
+    assert translated["voice_override"] and translated["assigned_voice"] == "Supertonic [F4]"
+    assert translated["text"] == "Translated"
+    assert "regenerate_dub" not in intro and "dub_take" not in intro
+    assert translated["regenerate_dub"] and translated["dub_take"] == "first"
+
+
+def test_batch_export_depends_on_actual_assignments_instead_of_analysis_controls():
+    import tempfile
+    from pathlib import Path
+    with patch.dict(os.environ, DUBBING_AI_WORKER="1"):
+        import modules.subtitles as subs
+    with (tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder,
+          patch.object(subs, "SCRIPT_DIR", folder)):
+        video = Path(folder) / "episode.mkv"
+        srt = video.with_suffix(".srt")
+        srt.touch()
+        video.touch()
+        _, path = subs.create_project_structure(video)
+        output = Path(folder) / "dub.mkv"
+        output.touch()
+        settings = dict(max_speakers=6, profile_names=None)
+        project = dict(steps_completed=dict(diarization=True, final_export=True),
+                       speakers={"Anna": dict(supertonic_voice="F1")},
+                       subtitles=[dict(speaker="Anna", assigned_voice="F4", voice_override=True)],
+                       diarization_settings=dict(max_speakers=None, profile_names=["Old profile"]),
+                       dub_export=dict(filename=output.name, language="cs", engine="supertonic",
+                                       clone_model="higgs", subtitle_mtime=srt.stat().st_mtime))
+        subs.save_project(project, path)
+        assert subs.is_batch_video_up_to_date(video, srt, "cs", settings=settings)
+        loaded = subs.load_or_init_project(str(video), path)
+        loaded["subtitles"][0]["regenerate_dub"] = True
+        subs.save_project(loaded, path)
+        assert not subs.is_batch_video_up_to_date(video, srt, "cs", settings=settings)
+        loaded["subtitles"][0]["regenerate_dub"] = False
+        subs.save_project(loaded, path)
+        assert subs.is_batch_video_up_to_date(video, srt, "cs", settings=settings)
+        loaded["subtitles"][0]["assigned_voice"] = "F3"
+        subs.save_project(loaded, path)
+        assert not subs.is_batch_video_up_to_date(video, srt, "cs", settings=settings)
+        assert subs.has_saved_cast(loaded)

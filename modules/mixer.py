@@ -29,6 +29,41 @@ def apply_studio_vocal_clarity(input_wav, output_wav, speed_factor=1.0, eq_perso
     ]
     run_cmd(cmd)
 
+def dub_audio_problem(path, text, fitted=False):
+    """Reject unreadable, silent or implausibly short speech, allowing fast delivery."""
+    letters = sum(c.isalnum() for c in text)
+    # A conservative floor, independent of subtitle gaps and long display times.
+    minimum = max(0.06, letters / 36.0)
+    if fitted:
+        minimum /= 1.4
+    try:
+        with sf.SoundFile(path) as audio:
+            duration = len(audio) / audio.samplerate
+            if duration < minimum:
+                return f"only {duration:.3f}s for {letters} characters (minimum {minimum:.2f}s)"
+            if not letters:
+                return None
+            first = last = None
+            offset = 0
+            for block in audio.blocks(blocksize=32768, dtype="float32", always_2d=True):
+                if not np.isfinite(block).all():
+                    return "non-finite samples"
+                active = np.flatnonzero(np.max(np.abs(block), axis=1) > 0.001)
+                if active.size:
+                    if first is None:
+                        first = offset + active[0]
+                    last = offset + active[-1]
+                offset += len(block)
+            if first is None:
+                return "silent audio"
+            span = (last - first + 1) / audio.samplerate
+            if span < minimum:
+                return f"only {span:.3f}s after excluding silence (minimum {minimum:.2f}s)"
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f"unreadable audio: {exc}"
+    return None
+
+
 def fit_audio_strictly_to_slot(raw_wav, final_wav, allocated_time, eq_persona="neutral", sr=SAMPLE_RATE):
     allocated_time = max(0.5, float(allocated_time))
     data, file_sr = sf.read(raw_wav)

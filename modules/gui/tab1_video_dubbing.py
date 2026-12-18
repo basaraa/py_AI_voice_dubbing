@@ -16,6 +16,7 @@ import time
 import math
 import shutil
 import threading
+import uuid
 import subprocess
 from pathlib import Path
 import tkinter as tk
@@ -48,10 +49,11 @@ from modules.subtitles import (
     parse_srt_file, split_text_into_sentences_list, create_project_structure,
     load_or_init_project, save_project, sync_subtitles_with_disk,
     export_working_file, extract_clean_text_from_srt,
-    import_working_file, is_batch_video_up_to_date, matches_diarization_settings
+    import_working_file, is_batch_video_up_to_date, matches_diarization_settings,
+    has_saved_cast, voice_assignment_signature, sync_dub_requests
 )
 from modules.mixer import (
-    apply_studio_vocal_clarity, fit_audio_strictly_to_slot,
+    apply_studio_vocal_clarity, fit_audio_strictly_to_slot, dub_audio_problem,
     mix_and_export_video
 )
 from modules.tts import DynamicDubbingEngine, play_any_voice_sample, validate_tts_language
@@ -249,6 +251,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         command=lambda: max_spk_spin.configure(state="disabled" if dynamic_var.get() else "normal"),
     ).pack(side="left", padx=(12, 0))
 
+    verify_dubs_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(voice_settings, text="Check Existing Dubs", variable=verify_dubs_var).pack(side="left", padx=(12, 0))
+
     def update_engine_options():
         language = lang_combo.get()
         clone_labels = {}
@@ -310,10 +315,10 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     vol_frame.grid(row=5, column=1, columnspan=2, sticky="w", pady=(3, 2))
 
     ttk.Label(vol_frame, text="Dubbing Volume:").pack(side="left", padx=(0, 2))
-    dlg_vol_var = tk.DoubleVar(value=0.90)
+    dlg_vol_var = tk.DoubleVar(value=0.75)
     dlg_scale = ttk.Scale(vol_frame, from_=0.50, to=1.40, variable=dlg_vol_var, orient="horizontal", length=75)
     dlg_scale.pack(side="left")
-    dlg_lbl = ttk.Label(vol_frame, text="90%")
+    dlg_lbl = ttk.Label(vol_frame, text="75%")
     dlg_lbl.pack(side="left", padx=(2, 10))
     dlg_scale.config(command=lambda v: dlg_lbl.config(text=f"{int(float(v)*100)}%"))
 
@@ -1043,22 +1048,41 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     ttk.Button(sub_toolbar, text="✓ Apply to Selected", style="Accent.TButton", command=assign_voice_to_selected_subtitles).pack(side="left", padx=3)
     ttk.Button(sub_toolbar, text="🎭 Create Profile from Selected", command=create_profile_from_selected_subtitles).pack(side="left", padx=3)
     ttk.Button(sub_toolbar, text="↺ Reset to Character", command=reset_selected_subtitles_voice).pack(side="left", padx=3)
-    ttk.Button(sub_toolbar, text="Select All", command=lambda: sub_tree.selection_set(sub_tree.get_children())).pack(side="left", padx=3)
+    def toggle_redub():
+        if dub_btn.instate(["disabled"]):
+            return
+        selected = set(sub_tree.selection())
+        lines = [s for s in dub_state["data"].get("subtitles", []) if str(s["id"]) in selected]
+        if not lines:
+            messagebox.showinfo("Redub", "Select one or more subtitle rows first.")
+            return
+        pending = not all(s.get("regenerate_dub") for s in lines)
+        for line in lines:
+            line["regenerate_dub"] = pending
+        save_project(dub_state["data"], dub_state["proj_file"])
+        for line in lines:
+            sub_tree.set(str(line["id"]), "redub", "✓" if pending else "")
+        action = "Queued for the next dub" if pending else "Removed from the redub queue"
+        log(f"[Redub] {action}: {len(lines)} row(s).")
 
-    sub_columns = ("id", "time", "speaker", "voice", "text")
+    ttk.Button(sub_toolbar, text="Toggle Redub", command=toggle_redub).pack(side="left", padx=3)
+
+    sub_columns = ("id", "redub", "time", "speaker", "voice", "text")
     sub_tree = ttk.Treeview(sub_frame, columns=sub_columns, show="headings", height=5, selectmode="extended")
 
     sub_tree.heading("id", text="#", command=lambda: sort_treeview(sub_tree, "id", sub_tree_sort_state))
+    sub_tree.heading("redub", text="Redub")
     sub_tree.heading("time", text="Timing", command=lambda: sort_treeview(sub_tree, "time", sub_tree_sort_state))
     sub_tree.heading("speaker", text="Character (? = review)", command=lambda: sort_treeview(sub_tree, "speaker", sub_tree_sort_state))
     sub_tree.heading("voice", text="Assigned Voice", command=lambda: sort_treeview(sub_tree, "voice", sub_tree_sort_state))
     sub_tree.heading("text", text="Subtitle Text", command=lambda: sort_treeview(sub_tree, "text", sub_tree_sort_state))
 
     sub_tree.column("id", width=45, anchor="center")
+    sub_tree.column("redub", width=60, anchor="center", stretch=False)
     sub_tree.column("time", width=180, anchor="center")
     sub_tree.column("speaker", width=145, anchor="center")
     sub_tree.column("voice", width=220, anchor="w")
-    sub_tree.column("text", width=480, anchor="w")
+    sub_tree.column("text", width=420, anchor="w")
 
     sub_tree.pack(side="left", fill="both", expand=True)
     sub_scroll = ttk.Scrollbar(sub_frame, orient="vertical", command=sub_tree.yview)
@@ -1097,7 +1121,12 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
             time_str = f"{format_timestamp_srt(s['start'])} --> {format_timestamp_srt(s['end'])}"
             display_name = f"? {spk}" if s.get("speaker_uncertain") else spk
-            sub_tree.insert("", tk.END, iid=str(sid), values=(sid, time_str, display_name, assigned_v, s.get("text", "")))
+            mark = "✓" if s.get("regenerate_dub") else ""
+            sub_tree.insert("", tk.END, iid=str(sid), values=(sid, mark, time_str, display_name, assigned_v, s.get("text", "")))
+
+    def clear_redub_mark(project, sid):
+        if dub_state["data"] is project and sub_tree.exists(sid):
+            sub_tree.set(sid, "redub", "")
 
     def on_default_engine_change(event=None):
         if engine_var.get() in CLONE_ENGINES:
@@ -1218,7 +1247,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 pairs.append((full_vid_path, sub_path))
         return pairs
 
-    def process_analyze(v_path, settings, srt_p=None, is_batch=False):
+    def process_analyze(v_path, settings, srt_p=None, is_batch=False, force_re=False):
         try:
             if not os.path.exists(v_path):
                 if not is_batch:
@@ -1239,7 +1268,13 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             if dub_state["cancel_requested"]:
                 return False
 
-            src_audio_idx = get_selected_audio_track_index(v_path, is_batch=is_batch)
+            project = dub_state["data"]
+            reuse_batch = is_batch and not force_re and has_saved_cast(project)
+            src_audio_idx = project.get("source_audio_index") if reuse_batch else None
+            if src_audio_idx is None and reuse_batch:
+                src_audio_idx = project.get("extracted_audio_stream_index")
+            if src_audio_idx is None:
+                src_audio_idx = get_selected_audio_track_index(v_path, is_batch=is_batch)
             dub_state["data"]["source_audio_index"] = src_audio_idx
             prev_idx = dub_state["data"].get("extracted_audio_stream_index")
 
@@ -1282,21 +1317,6 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 speech_audio = vocals_path
                 dub_state["data"]["vocals_audio"] = vocals_path
                 dub_state["data"]["bgm_audio"] = bgm_path
-
-            center_wav = os.path.join(dub_state["folders"]["audio"], "diarization_center.wav")
-            if not os.path.exists(center_wav):
-                extracted_center = extract_center_channel_for_diarization(
-                    v_path, center_wav, audio_stream_index=src_audio_idx, log_cb=log
-                )
-            else:
-                extracted_center = center_wav
-
-            diarization_audio = extracted_center if extracted_center and os.path.exists(extracted_center) else speech_audio
-            dub_state["data"]["diarization_source"] = diarization_audio
-            if settings["clean_speech"]:
-                enhanced_wav = os.path.join(dub_state["folders"]["audio"], "diarization_enhanced.wav")
-                diarization_audio = run_job("enhance", log, input_wav=diarization_audio, output_wav=enhanced_wav)
-            dub_state["data"]["diarization_audio"] = diarization_audio
 
             if dub_state["cancel_requested"]:
                 return False
@@ -1343,24 +1363,40 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             if dub_state["cancel_requested"]:
                 return False
 
-            has_diarization = dub_state["data"].get("steps_completed", {}).get("diarization", False)
-            existing_speakers = dub_state["data"].get("speakers", {})
-            force_re = force_reanalyze_var.get()
-
-            reuse = matches_diarization_settings(dub_state["data"], settings) and not track_changed
-            if settings["max_speakers"] is None:
-                previous = dub_state["data"].get("subtitles", [])
-                reuse = reuse and len(previous) == len(segments) and all(
-                    (old["start"], old["end"]) == (new["start"], new["end"])
-                    for old, new in zip(previous, segments))
-            if has_diarization and existing_speakers and not force_re and reuse:
-                log(f"[Analysis] Using existing character analysis and voice assignments from project ({len(existing_speakers)} characters). Diarization skipped.")
-                speakers = existing_speakers
-                segments = sync_subtitles_with_disk(dub_state["data"].get("subtitles", []), segments, speakers)
+            if not segments:
+                raise ValueError("No subtitle lines were found. Saved voice assignments were left unchanged.")
+            previous = project.get("subtitles", [])
+            reuse = reuse_batch
+            if (not is_batch and not force_re and not track_changed
+                    and project["steps_completed"].get("diarization") and project.get("speakers")):
+                reuse = matches_diarization_settings(project, settings)
+                if settings["max_speakers"] is None:
+                    reuse = reuse and len(previous) == len(segments) and all(
+                        (old["start"], old["end"]) == (new["start"], new["end"])
+                        for old, new in zip(previous, segments))
+            if reuse:
+                speakers = project["speakers"]
+                log(f"[Analysis] Reusing saved voices for {len(speakers)} characters. Diarization skipped.")
+                segments = sync_subtitles_with_disk(previous, segments, speakers)
                 prog_var.config(value=80)
             else:
+                center_wav = os.path.join(dub_state["folders"]["audio"], "diarization_center.wav")
+                extracted_center = center_wav
+                if not os.path.exists(center_wav):
+                    extracted_center = extract_center_channel_for_diarization(
+                        v_path, center_wav, audio_stream_index=src_audio_idx, log_cb=log)
+                diarization_audio = extracted_center if extracted_center and os.path.exists(extracted_center) else speech_audio
+                project["diarization_source"] = diarization_audio
+                if settings["clean_speech"]:
+                    enhanced_wav = os.path.join(dub_state["folders"]["audio"], "diarization_enhanced.wav")
+                    diarization_audio = run_job("enhance", log, input_wav=diarization_audio, output_wav=enhanced_wav)
+                project["diarization_audio"] = diarization_audio
+                if dub_state["cancel_requested"]:
+                    return False
                 segments, speakers = analyze_characters(
                     diarization_audio, segments, settings, dub_state["folders"]["speakers"])
+                if any(s.get("regenerate_dub") or s.get("dub_take") for s in previous):
+                    sync_dub_requests(previous, segments)
                 prog_var.config(value=80)
 
                 if dub_state["cancel_requested"]:
@@ -1392,7 +1428,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 batch_dub_btn.config(state="normal")
                 cancel_btn.config(state="disabled")
 
-    def process_dub(is_batch=False, engine_selection=None):
+    def process_dub(is_batch=False, engine_selection=None, verify=False, check_only=False):
+        """In check-only mode return None for a cache miss, False for a job failure."""
         tts_engine = None
         try:
             if not dub_state["data"].get("speakers"):
@@ -1439,12 +1476,12 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 )
                 if ref and active in ("higgs", "chatterbox"):
                     ref = validate_dubbing_reference(ref, dub_state)
-                resolved_subtitles.append({**item, "synthesis_voice": (active, voice, ref)})
+                resolved_subtitles.append({**item, "synthesis_voice": (active, voice, ref), "_sources": [item]})
             subtitles = merge_continuous_subtitles(resolved_subtitles, max_gap=0.40, speakers=spks_map)
 
             # Clean legacy index-based audio chunks (hash-based chunks are preserved)
             gen_dir = dub_state["folders"]["generated"]
-            if os.path.exists(gen_dir):
+            if not check_only and os.path.exists(gen_dir):
                 _valid_keys = set()
                 for _s in subtitles:
                     _valid_keys.add(_s.get("audio_chunk_key", ""))
@@ -1458,9 +1495,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                             except Exception:
                                 pass
 
-            tts_engine = DynamicDubbingEngine(target_lang=tgt_lang, engine_type=dub_engine, state=dub_state)
-
             total_subs = len(subtitles)
+            if check_only and not total_subs:
+                raise RuntimeError("No saved subtitle blocks available for verification.")
             generated_items = []
             cached_lines_count = 0
             new_lines_count = 0
@@ -1500,6 +1537,12 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     cache_sig = f"[{act_engine}:{tgt_lang}:{_voice_key}:{allocated_time:.6f}]\n{text}".strip()
                 else:
                     cache_sig = f"[{act_engine}:{_voice_key}]\n{text}".strip()
+                # Never overwrite the shared cache for another occurrence of the same words.
+                sources = item["_sources"]
+                redub = any(s.get("regenerate_dub") for s in sources)
+                take = uuid.uuid4().hex if redub else item.get("dub_take")
+                if take:
+                    cache_sig = f"take={take}\n{cache_sig}"
                 _chunk_hash = _hashlib.md5(cache_sig.encode("utf-8")).hexdigest()[:12]
                 # Backward compatibility: reuse legacy sub_{sub_id} audio chunk if identical
                 _old_key = item.get("audio_chunk_key", f"sub_{sub_id:05d}")
@@ -1509,7 +1552,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 # Backward compatibility: check legacy sub_{sub_id} files
                 _old_wav = os.path.join(dub_state["folders"]["generated"], f"{_old_key}.wav")
                 _old_txt = os.path.join(dub_state["folders"]["generated"], f"{_old_key}.txt")
-                if not os.path.exists(final_gen_wav) and os.path.exists(_old_wav):
+                if not check_only and not take and not os.path.exists(final_gen_wav) and os.path.exists(_old_wav):
                     try:
                         import shutil as _shutil
                         _shutil.copy2(_old_wav, final_gen_wav)
@@ -1519,34 +1562,66 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                         pass
                 cache_valid = False
 
-                if os.path.exists(final_gen_wav) and os.path.getsize(final_gen_wav) > 100 and os.path.exists(sub_txt):
+                if not redub and os.path.exists(final_gen_wav) and os.path.getsize(final_gen_wav) > 100 and os.path.exists(sub_txt):
                     try:
                         with open(sub_txt, "r", encoding="utf-8-sig") as f:
                             if f.read().strip() == cache_sig:
-                                cache_valid = True
+                                problem = dub_audio_problem(final_gen_wav, text, fitted=True)
+                                if verify and not problem and os.path.isfile(raw_wav):
+                                    problem = dub_audio_problem(raw_wav, text)
+                                    if problem:
+                                        problem = f"raw recording: {problem}"
+                                cache_valid = problem is None
+                                if problem:
+                                    log(f"[Synthesis] Ignoring cached block {sub_id}: {problem}.")
                     except Exception:
                         cache_valid = False
 
                 if cache_valid:
                     cached_lines_count += 1
                 else:
+                    if check_only:
+                        log(f"[Check] Missing, outdated or invalid recording for rows {sources[0]['id']}–{sources[-1]['id']}. Checking all blocks during repair.")
+                        return None
+                    if tts_engine is None:
+                        tts_engine = DynamicDubbingEngine(target_lang=tgt_lang, engine_type=dub_engine, state=dub_state)
                     new_lines_count += 1
                     log(f"[Synthesis ({act_engine})] ({idx+1}/{total_subs}) [{spk} | {act_voice or os.path.basename(act_ref_wav or '')}] '{text[:35]}...'")
                     
-                    _, persona_eq = tts_engine.generate_speech(
-                        text=text,
-                        spk_id=spk,
-                        ref_voice_wav=act_ref_wav,
-                        output_wav_path=raw_wav,
-                        target_duration=allocated_time,
-                        log_cb=log,
-                        explicit_voice=act_voice,
-                        explicit_engine=act_engine
-                    )
-                    fit_audio_strictly_to_slot(raw_wav, final_gen_wav, allocated_time, eq_persona=persona_eq)
+                    for attempt in range(1, 4):
+                        if dub_state["cancel_requested"]:
+                            return False
+                        _, persona_eq = tts_engine.generate_speech(
+                            text=text, spk_id=spk, ref_voice_wav=act_ref_wav,
+                            output_wav_path=raw_wav, target_duration=allocated_time,
+                            log_cb=log, explicit_voice=act_voice, explicit_engine=act_engine
+                        )
+                        problem = dub_audio_problem(raw_wav, text)
+                        if not problem:
+                            fit_audio_strictly_to_slot(raw_wav, final_gen_wav, allocated_time, eq_persona=persona_eq)
+                            problem = dub_audio_problem(final_gen_wav, text, fitted=True)
+                        if not problem:
+                            break
+                        log(f"[Synthesis] Rejected block {sub_id}, attempt {attempt}/3: {problem}.")
+                    else:
+                        raise RuntimeError(
+                            f"Invalid audio for subtitle rows {sources[0]['id']}–{sources[-1]['id']} "
+                            f"after 3 attempts: {problem}."
+                        )
 
                     with open(sub_txt, "w", encoding="utf-8") as f:
                         f.write(cache_sig + "\n")
+                    if redub:
+                        # The first cue identifies the cached take for the entire merged block.
+                        sources[0]["dub_take"] = take
+                        marked = [s for s in sources if s.get("regenerate_dub")]
+                        for source in marked:
+                            source["regenerate_dub"] = False
+                        dub_state["data"]["steps_completed"]["final_export"] = False
+                        save_project(dub_state["data"], dub_state["proj_file"])
+                        for source in marked:
+                            root.after(0, clear_redub_mark, dub_state["data"], str(source["id"]))
+                        log(f"[Redub] Replaced audio for subtitle rows {sources[0]['id']}–{sources[-1]['id']}.")
 
                 item["final_audio"] = final_gen_wav
                 item["audio_chunk_key"] = f"sub_{_chunk_hash}"
@@ -1554,16 +1629,21 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 generated_items.append(item)
                 prog_var.config(value=int((idx + 1) / max(1, total_subs) * 75))
 
+            if check_only:
+                log(f"[Check] All {cached_lines_count} cached blocks passed. Keeping the existing export.")
+                prog_var.config(value=100)
+                return True
             log(f"[Synthesis] Done: {cached_lines_count} lines loaded from cache, {new_lines_count} newly synthesized.")
-            tts_engine.unload_model()
-            tts_engine = None
+            if tts_engine is not None:
+                tts_engine.unload_model()
+                tts_engine = None
 
             if dub_state["cancel_requested"]:
                 log("[Dubbing] Dubbing was cancelled by user.")
                 return False
 
             v_path = dub_state["video_path"]
-            src_audio_idx = get_selected_audio_track_index(v_path, is_batch=is_batch)
+            src_audio_idx = dub_state["data"]["source_audio_index"] if is_batch else get_selected_audio_track_index(v_path)
             dub_state["data"]["source_audio_index"] = src_audio_idx
             prev_idx = dub_state["data"].get("extracted_audio_stream_index")
             if prev_idx is not None and prev_idx != src_audio_idx:
@@ -1627,6 +1707,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             dub_state["data"]["dub_export"] = {
                 "filename": out_video.name, "language": tgt_lang, "engine": dub_engine,
                 "clone_model": clone_engine, "subtitle_mtime": subtitle_mtime,
+                "voice_assignments": voice_assignment_signature(dub_state["data"]),
             }
             save_project(dub_state["data"], dub_state["proj_file"])
 
@@ -1733,16 +1814,18 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 whisper_sub_btn.config(state="normal")
             cancel_btn.config(state="disabled")
 
-    def task_analyze(settings):
+    def task_analyze(settings, force_re):
         v = video_entry.get().strip()
         s = sub_entry.get().strip()
-        process_analyze(v, settings, srt_p=s, is_batch=False)
+        process_analyze(v, settings, srt_p=s, is_batch=False, force_re=force_re)
 
     def task_dub():
-        process_dub(is_batch=False)
+        process_dub(is_batch=False, verify=verify_dubs_var.get())
 
-    def task_batch_dub(settings):
+    def task_batch_dub(settings, force_re):
         try:
+            verify = verify_dubs_var.get()
+            verified_count = repaired_count = 0
             v_entry_val = video_entry.get().strip()
             if v_entry_val and os.path.exists(v_entry_val):
                 folder_to_scan = os.path.dirname(os.path.abspath(v_entry_val))
@@ -1785,8 +1868,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     break
 
                 # Check: if video is already dubbed and .srt is unchanged, skip
-                if not force_reanalyze_var.get() and is_batch_video_up_to_date(
-                        vid_file, sub_file, tgt_lang, default_engine, clone_engine, settings):
+                current = not force_re and is_batch_video_up_to_date(
+                    vid_file, sub_file, tgt_lang, default_engine, clone_engine, settings)
+                if current and not verify:
                     log(f"[Batch] ({b_idx + 1}/{total_videos}) Video {os.path.basename(vid_file)} already up to date (.srt unchanged). Skipping.")
                     completed_count += 1
                     continue
@@ -1804,29 +1888,51 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     sub_entry.insert(0, s)
                 ])
 
+                if current:
+                    log(f"[Check] Verifying cached dialogue for {os.path.basename(vid_file)}...")
+                    init_project_state(vid_file)
+                    checked = process_dub(is_batch=True, engine_selection=(tgt_lang, default_engine, clone_engine),
+                                          verify=True, check_only=True)
+                    if dub_state["cancel_requested"]:
+                        break
+                    if checked is False:
+                        raise RuntimeError(f"Verification failed for {os.path.basename(vid_file)}. See the log for details.")
+                    if checked:
+                        verified_count += 1
+                        completed_count += 1
+                        continue
+                    # A cancelled repair must not leave the old export marked current.
+                    dub_state["data"]["steps_completed"]["final_export"] = False
+                    save_project(dub_state["data"], dub_state["proj_file"])
+
                 # Step 1: Character Analysis & Audio Separation
-                ok_analyze = process_analyze(vid_file, settings, srt_p=sub_file, is_batch=True)
+                ok_analyze = process_analyze(vid_file, settings, srt_p=sub_file, is_batch=True, force_re=force_re)
                 if dub_state["cancel_requested"]:
                     break
                 if not ok_analyze:
                     raise RuntimeError(f"Analysis failed for {os.path.basename(vid_file)}. See the log for details.")
 
                 # Step 2: Speech Synthesis & Video Export
-                ok_dub = process_dub(is_batch=True, engine_selection=(tgt_lang, default_engine, clone_engine))
+                ok_dub = process_dub(is_batch=True, engine_selection=(tgt_lang, default_engine, clone_engine), verify=verify)
                 if dub_state["cancel_requested"]:
                     break
                 if not ok_dub:
                     raise RuntimeError(f"Dubbing failed for {os.path.basename(vid_file)}. See the log for details.")
 
                 completed_count += 1
+                if current:
+                    repaired_count += 1
                 log(f"[Batch] ({b_idx + 1}/{total_videos}) COMPLETED: {os.path.basename(vid_file)}")
 
             if dub_state["cancel_requested"]:
                 log(f"[Batch] Interrupted on user request. Completed: {completed_count} of {total_videos} videos.")
                 messagebox.showinfo("Cancelled", f"Batch processing was cancelled by user.\nCompleted {completed_count} of {total_videos} videos.")
             else:
-                log(f"[Batch] Done! All {completed_count} videos successfully dubbed and exported.")
-                messagebox.showinfo("Batch Dubbing Done", f"Successfully completed batch dubbing for all {completed_count} videos!")
+                summary = f"Completed {completed_count} videos."
+                if verify:
+                    summary += f"\nExisting exports verified unchanged: {verified_count}\nExisting exports repaired: {repaired_count}"
+                log(f"[Batch] {summary}")
+                messagebox.showinfo("Batch Dubbing Done", summary)
 
         except Exception as e:
             log(f"[BATCH ERROR] {str(e)}")
@@ -1852,6 +1958,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         if fn:
             items = import_working_file(fn)
             if items:
+                sync_dub_requests(dub_state["data"].get("subtitles", []), items)
                 dub_state["data"]["subtitles"] = items
                 save_project(dub_state["data"], dub_state["proj_file"])
                 refresh_subtitle_table()
@@ -1883,10 +1990,16 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to delete project file: {e}")
 
+    def start_analysis_task(task):
+        settings = analysis_settings()
+        force_re = force_reanalyze_var.get()
+        force_reanalyze_var.set(False)
+        threading.Thread(target=task, args=(settings, force_re), daemon=True).start()
+
     reset_proj_btn.config(command=reset_project_memory)
-    analyze_btn.config(command=lambda: threading.Thread(target=task_analyze, args=(analysis_settings(),), daemon=True).start())
+    analyze_btn.config(command=lambda: start_analysis_task(task_analyze))
     dub_btn.config(command=lambda: threading.Thread(target=task_dub, daemon=True).start())
-    batch_dub_btn.config(command=lambda: threading.Thread(target=task_batch_dub, args=(analysis_settings(),), daemon=True).start())
+    batch_dub_btn.config(command=lambda: start_analysis_task(task_batch_dub))
     cancel_btn.config(command=lambda: dub_state.update({"cancel_requested": True}))
     export_work_btn.config(command=handle_export_work)
     import_work_btn.config(command=handle_import_work)

@@ -147,74 +147,60 @@ def split_text_into_sentences_list(raw_text, sentences_per_chunk=1):
         return sentences
     return [" ".join(sentences[i : i + chunk_size]) for i in range(0, len(sentences), chunk_size)]
 
+def _match_subtitles(old_subs, new_subs):
+    """Match all cues before copying voices so an inserted line cannot steal a later match."""
+    from bisect import bisect_left, bisect_right
+
+    def normalized(line):
+        return " ".join(line.get("text", "").split()).casefold()
+
+    ordered = sorted((s["start"], i) for i, s in enumerate(old_subs))
+    starts = [start for start, _ in ordered]
+    old_text = [normalized(s) for s in old_subs]
+    candidates = []
+    for idx, line in enumerate(new_subs):
+        start = line["start"]
+        text = normalized(line)
+        left = bisect_right(starts, start - 10.)
+        right = bisect_left(starts, start + 10.)
+        for old_start, old_idx in ordered[left:right]:
+            delta = abs(start - old_start)
+            same_text = old_text[old_idx] == text
+            if delta < .4:
+                priority = 0 if same_text else 1
+            elif same_text:
+                priority = 2
+            elif delta < 1.5:
+                priority = 3
+            else:
+                continue
+            candidates.append((priority, delta, abs(idx - old_idx), idx, old_idx))
+
+    matches = {}
+    used = set()
+    for _, _, _, idx, old_idx in sorted(candidates):
+        if idx not in matches and old_idx not in used:
+            matches[idx] = old_subs[old_idx]
+            used.add(old_idx)
+
+    return matches
+
+
+def sync_dub_requests(old_subs, new_subs):
+    """Keep takes and pending requests even when rebuilding speaker assignments."""
+    matches = _match_subtitles(old_subs, new_subs)
+    for idx, old in matches.items():
+        for key in ("regenerate_dub", "dub_take"):
+            if key in old:
+                new_subs[idx][key] = old[key]
+    return matches
+
+
 def sync_subtitles_with_disk(old_subs, new_subs, speakers):
-    """
-    Intelligently synchronizes subtitle lines loaded from .srt file with existing project state.
-    Preserves assigned characters, voices, and audio_chunk_keys for both unchanged and modified lines.
-
-    3-Phase 1-to-1 Matching:
-      1. Exact text match + start time proximity < 10s (unchanged lines retain exact voice and cache)
-      2. Timestamp slot alignment < 0.4s (handles edited text in the same scene slot)
-      3. Proximity fallback < 1.5s (fallback for timing shifts)
-    """
-    if not old_subs:
-        for s in new_subs:
-            spk = s.get("speaker", "Speaker_01")
-            spk_data = speakers.get(spk, {})
-            st_v = spk_data.get("supertonic_voice", "M1")
-            if not s.get("assigned_voice"):
-                s["assigned_voice"] = f"⚡ Supertonic [{st_v}]"
-        return new_subs
-
-    def _norm(t):
-        return " ".join(t.replace("\r", " ").replace("\n", " ").split()).lower()
-
-    available = list(old_subs)  # 1-to-1 consumption pool
+    matches = sync_dub_requests(old_subs, new_subs)
     synced = []
-
     for idx, new_s in enumerate(new_subs):
-        ns_text = _norm(new_s.get("text", ""))
-        ns_start = new_s["start"]
-        matched_old = None
-
-        # --- Fáza 1: rovnaký text + čas blízko (nezmenený riadok) ---
-        best1_diff = 10.0
-        best1_cand = None
-        for cand in available:
-            if _norm(cand.get("text", "")) == ns_text:
-                diff = abs(ns_start - cand["start"])
-                if diff < best1_diff:
-                    best1_diff = diff
-                    best1_cand = cand
-        if best1_cand is not None:
-            matched_old = best1_cand
-            available.remove(best1_cand)
-
-        # --- Fáza 2: rovnaký časový slot (editovaný text) ---
-        if matched_old is None:
-            best2_diff = 0.4
-            best2_cand = None
-            for cand in available:
-                diff = abs(ns_start - cand["start"])
-                if diff < best2_diff:
-                    best2_diff = diff
-                    best2_cand = cand
-            if best2_cand is not None:
-                matched_old = best2_cand
-                available.remove(best2_cand)
-
-        # --- Fáza 3: fallback – časový prekryv < 1.5 s ---
-        if matched_old is None:
-            best3_diff = 1.5
-            best3_cand = None
-            for cand in available:
-                diff = abs(ns_start - cand["start"])
-                if diff < best3_diff:
-                    best3_diff = diff
-                    best3_cand = cand
-            if best3_cand is not None:
-                matched_old = best3_cand
-                available.remove(best3_cand)
+        matched_old = matches.get(idx)
 
         if matched_old:
             new_s["speaker"] = matched_old.get("speaker", "Speaker_01")
@@ -225,16 +211,17 @@ def sync_subtitles_with_disk(old_subs, new_subs, speakers):
                     new_s[key] = matched_old[key]
             if matched_old.get("voice_override"):
                 new_s["voice_override"] = True
-            # Zachovaj audio_chunk_key pre cache reuse v process_dub
             if matched_old.get("audio_chunk_key"):
                 new_s["audio_chunk_key"] = matched_old["audio_chunk_key"]
         else:
-            new_s["speaker"] = "Speaker_01"
+            new_s["speaker"] = new_s.get("speaker") or "Speaker_01"
+            if old_subs:
+                new_s["speaker_uncertain"] = True
 
         if not new_s.get("assigned_voice"):
             spk_data = speakers.get(new_s["speaker"], {})
-            st_v = spk_data.get("supertonic_voice", "M1")
-            new_s["assigned_voice"] = f"⚡ Supertonic [{st_v}]"
+            st_v = spk_data.get("supertonic_voice") or "M1"
+            new_s["assigned_voice"] = spk_data.get("assigned_voice") or f"⚡ Supertonic [{st_v}]"
 
         new_s["id"] = idx + 1
         synced.append(new_s)
@@ -247,6 +234,26 @@ def matches_diarization_settings(project, settings):
     if previous is None:
         return settings["max_speakers"] is not None and settings["profile_names"] is None
     return previous == settings
+
+
+def has_saved_cast(project):
+    """Recognize completed analyses and older projects with saved line assignments."""
+    lines = project.get("subtitles", [])
+    return bool(project.get("speakers") and lines and (
+        project.get("steps_completed", {}).get("diarization")
+        or any(line.get("speaker") in project["speakers"] or line.get("assigned_voice") for line in lines)
+    ))
+
+
+def voice_assignment_signature(project):
+    """Track actual project edits independently from the analysis controls."""
+    import hashlib
+    assignments = [(s.get("speaker"), s.get("assigned_voice"), bool(s.get("voice_override")),
+                    s.get("detected_identity")) for s in project.get("subtitles", [])]
+    voices = {name: [data.get(key) for key in ("assigned_voice", "supertonic_voice",
+                                              "custom_voice_path", "voice_path", "is_profile")]
+              for name, data in project.get("speakers", {}).items()}
+    return hashlib.sha256(json.dumps([assignments, voices], sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
@@ -268,11 +275,16 @@ def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
 
     if not p_data.get("steps_completed", {}).get("final_export", False):
         return False
-    if settings is not None and not matches_diarization_settings(p_data, settings):
+    if any(line.get("regenerate_dub") for line in p_data.get("subtitles", [])):
+        return False
+    if settings is not None and not has_saved_cast(p_data) and not matches_diarization_settings(p_data, settings):
         return False
 
     export = p_data.get("dub_export")
     if export:
+        signature = export.get("voice_assignments")
+        if signature and signature != voice_assignment_signature(p_data):
+            return False
         filename = export.get("filename", "")
         return (
             bool(filename) and filename == os.path.basename(filename)
@@ -382,7 +394,13 @@ def create_project_structure(video_path):
 def load_or_init_project(video_path, project_file):
     if os.path.exists(project_file):
         with open(project_file, 'r', encoding='utf-8') as f:
-            return json.load(f)
+            project = json.load(f)
+        project.setdefault("steps_completed", {})
+        export = project.get("dub_export")
+        if export and "voice_assignments" not in export:
+            # Capture legacy assignments before any edit in the studio.
+            export["voice_assignments"] = voice_assignment_signature(project)
+        return project
     return {
         "video_path": video_path,
         "mode": "EXISTING_SRT",
