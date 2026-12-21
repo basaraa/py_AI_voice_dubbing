@@ -131,6 +131,29 @@ def test_batch_preserves_manual_assignments_when_a_subtitle_is_inserted():
     assert translated["regenerate_dub"] and translated["dub_take"] == "first"
 
 
+def test_batch_check_uses_actual_dialogue_even_after_moving_export():
+    import tempfile
+    with patch.dict(os.environ, DUBBING_AI_WORKER="1"):
+        import modules.subtitles as subs
+    with tempfile.TemporaryDirectory(dir=os.getcwd()) as folder:
+        path = os.path.join(folder, "episode.srt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+        project = dict(steps_completed=dict(final_export=True, diarization=True),
+                       speakers={"Speaker_01": {}}, subtitles=subs.parse_srt_file(path))
+        assert not subs.batch_export_reason(project, path, "cs")
+        project["dub_export"] = dict(filename="moved.mkv", subtitle_mtime=1, language="cs")
+        assert not subs.batch_export_reason(project, path, "cs")
+        line = project["subtitles"][0]
+        line["start"] = 0.5
+        assert "timing" in subs.batch_export_reason(project, path, "cs")
+        line.update(start=1., regenerate_dub=True)
+        assert "Redub" in subs.batch_export_reason(project, path, "cs")
+        line["regenerate_dub"] = False
+        project["steps_completed"]["final_export"] = False
+        assert subs.batch_export_reason(project, path, "cs")
+
+
 def test_batch_export_depends_on_actual_assignments_instead_of_analysis_controls():
     import tempfile
     from pathlib import Path

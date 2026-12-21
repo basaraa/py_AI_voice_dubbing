@@ -50,7 +50,7 @@ from modules.subtitles import (
     load_or_init_project, save_project, sync_subtitles_with_disk,
     export_working_file, extract_clean_text_from_srt,
     import_working_file, is_batch_video_up_to_date, matches_diarization_settings,
-    has_saved_cast, voice_assignment_signature, sync_dub_requests
+    has_saved_cast, voice_assignment_signature, sync_dub_requests, batch_export_reason
 )
 from modules.mixer import (
     apply_studio_vocal_clarity, fit_audio_strictly_to_slot, dub_audio_problem,
@@ -1552,7 +1552,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 # Backward compatibility: check legacy sub_{sub_id} files
                 _old_wav = os.path.join(dub_state["folders"]["generated"], f"{_old_key}.wav")
                 _old_txt = os.path.join(dub_state["folders"]["generated"], f"{_old_key}.txt")
-                if not check_only and not take and not os.path.exists(final_gen_wav) and os.path.exists(_old_wav):
+                if check_only and not take and not os.path.exists(final_gen_wav) and os.path.isfile(_old_wav):
+                    final_gen_wav, sub_txt = _old_wav, _old_txt
+                elif not take and not os.path.exists(final_gen_wav) and os.path.exists(_old_wav):
                     try:
                         import shutil as _shutil
                         _shutil.copy2(_old_wav, final_gen_wav)
@@ -1868,9 +1870,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     break
 
                 # Check: if video is already dubbed and .srt is unchanged, skip
-                current = not force_re and is_batch_video_up_to_date(
-                    vid_file, sub_file, tgt_lang, default_engine, clone_engine, settings)
-                if current and not verify:
+                if not verify and not force_re and is_batch_video_up_to_date(
+                        vid_file, sub_file, tgt_lang, default_engine, clone_engine, settings):
                     log(f"[Batch] ({b_idx + 1}/{total_videos}) Video {os.path.basename(vid_file)} already up to date (.srt unchanged). Skipping.")
                     completed_count += 1
                     continue
@@ -1888,9 +1889,19 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     sub_entry.insert(0, s)
                 ])
 
-                if current:
-                    log(f"[Check] Verifying cached dialogue for {os.path.basename(vid_file)}...")
+                check_existing = False
+                if verify and not force_re:
                     init_project_state(vid_file)
+                    reason = batch_export_reason(dub_state["data"], sub_file, tgt_lang)
+                    if reason:
+                        log(f"[Check] Export required: {reason}.")
+                    else:
+                        check_existing = True
+                elif verify:
+                    log("[Check] Export required: forced character analysis.")
+
+                if check_existing:
+                    log(f"[Check] Verifying cached dialogue for {os.path.basename(vid_file)}...")
                     checked = process_dub(is_batch=True, engine_selection=(tgt_lang, default_engine, clone_engine),
                                           verify=True, check_only=True)
                     if dub_state["cancel_requested"]:
@@ -1920,7 +1931,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     raise RuntimeError(f"Dubbing failed for {os.path.basename(vid_file)}. See the log for details.")
 
                 completed_count += 1
-                if current:
+                if check_existing:
                     repaired_count += 1
                 log(f"[Batch] ({b_idx + 1}/{total_videos}) COMPLETED: {os.path.basename(vid_file)}")
 

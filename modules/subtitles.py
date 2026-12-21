@@ -256,6 +256,32 @@ def voice_assignment_signature(project):
     return hashlib.sha256(json.dumps([assignments, voices], sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def batch_export_reason(project, sub_path, target_lang):
+    """Return why a cache check alone cannot confirm an existing dialogue mix."""
+    export = project.get("dub_export") or {}
+    if not project.get("steps_completed", {}).get("final_export", bool(export)):
+        return "No completed export or a previous export is pending"
+    if not has_saved_cast(project):
+        return "No saved character assignments"
+    if any(s.get("regenerate_dub") for s in project["subtitles"]):
+        return "Redub requested"
+    if export.get("language", project.get("target_lang", target_lang)) != target_lang:
+        return "Target language changed"
+    signature = export.get("voice_assignments")
+    if signature and signature != voice_assignment_signature(project):
+        return "Voice assignments changed"
+    disk = parse_srt_file(sub_path)
+    saved = project["subtitles"]
+    if not disk or len(saved) != len(disk):
+        return "Subtitle count changed or subtitles unavailable"
+    for old, new in zip(saved, disk):
+        if any(old.get(k) != new[k] for k in ("start", "end")):
+            return "Subtitle timing changed"
+        if old.get("text", "").split() != new["text"].split():
+            return "Subtitle text changed"
+    return ""
+
+
 def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
                               default_engine="supertonic", clone_engine="higgs", settings=None):
     """
