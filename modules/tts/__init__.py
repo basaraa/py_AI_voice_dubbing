@@ -7,6 +7,13 @@ from modules.tts.xtts_engine import load_xtts_model, synthesize_xtts
 from modules.tts.chatterbox_engine import CHATTERBOX_CHECKPOINTS, load_chatterbox_model, synthesize_chatterbox
 
 
+def tts_cache_engine(engine_type, higgs_precision):
+    """Keep legacy NF4 keys and separate unquantized Higgs recordings."""
+    if engine_type == "higgs" and higgs_precision != "NF4":
+        return f"higgs:{higgs_precision}"
+    return engine_type
+
+
 def validate_tts_language(engine_type, target_lang):
     if engine_type == "higgs" and target_lang not in ("cs", "ja"):
         raise ValueError("Higgs V3 is available for Czech (cs) and Japanese (ja) in this app.")
@@ -66,7 +73,8 @@ class DynamicDubbingEngine:
         is_female = avg_f0 >= 175.0
         return random.choice(SUPERTONIC_FEMALE_VOICES) if is_female else random.choice(SUPERTONIC_MALE_VOICES)
 
-    def generate_speech(self, text, spk_id, ref_voice_wav, output_wav_path, target_duration=None, log_cb=print, explicit_voice=None, explicit_engine=None, speed=1.0):
+    def generate_speech(self, text, spk_id, ref_voice_wav, output_wav_path, target_duration=None,
+                        log_cb=print, explicit_voice=None, explicit_engine=None, speed=1.0, higgs_precision="NF4"):
         if not text or not text.strip():
             sf.write(output_wav_path, np.zeros(int(SAMPLE_RATE * 0.2), dtype=np.float32), SAMPLE_RATE)
             return output_wav_path, "neutral"
@@ -90,13 +98,16 @@ class DynamicDubbingEngine:
             return request(self.worker, "speech", log_cb, lang=self.target_lang, text=text,
                            spk_id=spk_id, ref_voice_wav=ref_voice_wav, output_wav_path=output_wav_path,
                            target_duration=target_duration, explicit_voice=explicit_voice,
-                           explicit_engine=active_engine, speed=speed)
+                           explicit_engine=active_engine, speed=speed, higgs_precision=higgs_precision)
 
         if active_engine == "higgs":
             from modules.tts.higgs_engine import load_higgs_model, synthesize_higgs
             self._release_other_gpu_models("higgs")
+            if self.higgs_model is not None and self.higgs_model["precision"] != higgs_precision:
+                self.higgs_model = None
+                clear_vram()
             if self.higgs_model is None:
-                self.higgs_model = load_higgs_model(log_cb=log_cb)
+                self.higgs_model = load_higgs_model(log_cb=log_cb, precision=higgs_precision)
             synthesize_higgs(self.higgs_model, text, ref_voice_wav, output_wav_path, log_cb=log_cb)
             return output_wav_path, "neutral"
 
@@ -152,7 +163,8 @@ class DynamicDubbingEngine:
 # UKÁŽKA A PREHRÁVANIE SAMPLOV HLASOV
 # ==============================================================================
 
-def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print, voice_info=None, clone_model="higgs"):
+def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print, voice_info=None,
+                          clone_model="higgs", higgs_precision="NF4"):
     """
     Auditions any selected voice (Supertonic, Edge-TTS, or Custom Clone).
     Uses localized sample sentences and disk caching for instant 0ms playback.
@@ -218,7 +230,8 @@ def play_any_voice_sample(voice_label, target_lang="cs", log_cb=print, voice_inf
             reference = validate_dubbing_reference(info["path"], {}) if info["type"] == "clone" else None
             with TemporaryDirectory(prefix="tts_preview_") as folder:
                 wav = str(Path(folder) / "preview.wav")
-                engine.generate_speech(sample_txt, "Narrator", reference, wav, log_cb=log_cb)
+                engine.generate_speech(sample_txt, "Narrator", reference, wav, log_cb=log_cb,
+                                       higgs_precision=higgs_precision)
                 data, sr = sf.read(wav)
             sd.stop()
             sd.play(data, sr)

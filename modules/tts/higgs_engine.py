@@ -8,7 +8,7 @@ from modules.audio_utils import (
     get_cached_tts_files,
     get_or_create_reference_transcription,
 )
-from modules.config import sf
+from modules.config import HIGGS_PRECISIONS, sf
 from modules.ai_runtime import DEVICE, torch
 
 
@@ -21,12 +21,33 @@ BOC_ID = 1024
 EOC_ID = 1025
 
 
-def load_higgs_model(log_cb=print):
-    """Loads Higgs TTS 3 (4-bit NF4 on CUDA) and its native audio codec."""
+def _higgs_model_options(precision):
+    """Choose the language model weights independently of the FP32 audio codec."""
+    if precision not in HIGGS_PRECISIONS:
+        raise ValueError(f"Unknown Higgs precision: {precision}")
+    options = {"device_map": {"": DEVICE}, "dtype": torch.bfloat16}
+    if DEVICE != "cuda":
+        return options
+    if not torch.cuda.is_bf16_supported():
+        if precision == "BF16":
+            raise RuntimeError("This GPU does not support BF16. Select NF4 under Higgs Precision.")
+        options["dtype"] = torch.float16
+    if precision == "NF4":
+        from transformers import BitsAndBytesConfig
+
+        options["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=options["dtype"],
+        )
+    return options
+
+
+def load_higgs_model(log_cb=print, precision="NF4"):
+    """Load Higgs TTS 3 at the selected precision and its native audio codec."""
     try:
-        from transformers import AutoConfig, AutoTokenizer
-        from transformers import BitsAndBytesConfig, HiggsAudioV2TokenizerModel
+        from transformers import AutoConfig, AutoTokenizer, HiggsAudioV2TokenizerModel
         from transformers.dynamic_module_utils import get_class_from_dynamic_module
+        model_options = _higgs_model_options(precision)
     except ImportError as exc:
         raise RuntimeError(f"Higgs could not start. Check the startup package installation log. {exc}") from exc
 
@@ -42,18 +63,8 @@ def load_higgs_model(log_cb=print):
 
     model_dir = assets["config.json"].parent
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
-    dtype = torch.bfloat16
-    model_options = {"device_map": {"": DEVICE}, "dtype": dtype}
-    if DEVICE == "cuda":
-        if not torch.cuda.is_bf16_supported():
-            dtype = torch.float16
-            model_options["dtype"] = dtype
-        model_options["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True, bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype,
-        )
-    precision = "4-bit NF4" if DEVICE == "cuda" else "BF16"
-    log_cb(f"[Higgs TTS 3] Loading {precision} on {DEVICE.upper()}...")
+    mode = "4-bit NF4" if "quantization_config" in model_options else "BF16"
+    log_cb(f"[Higgs TTS 3] Loading {mode} on {DEVICE.upper()}...")
 
     from transformers.utils import logging as hf_logging
 
@@ -83,7 +94,8 @@ def load_higgs_model(log_cb=print):
         codec_assets["config.json"].parent, local_files_only=True,
         use_safetensors=True, dtype=torch.float32, device_map={"": DEVICE},
     ).eval()
-    return {"model": model, "tokenizer": tokenizer, "ref_key": None, "ref_codes": None, "ref_text": None}
+    return {"model": model, "tokenizer": tokenizer, "precision": precision,
+            "ref_key": None, "ref_codes": None, "ref_text": None}
 
 
 def _apply_delay_pattern(codes_tn):

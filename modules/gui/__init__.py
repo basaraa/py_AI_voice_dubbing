@@ -53,13 +53,17 @@ def create_app():
             except Exception:
                 pass
 
+    # Both tabs use the same GPU. Each job snapshots this choice when it starts.
+    higgs_precision = tk.StringVar(master=root, value="NF4")
+
     # Mount Tab 1: Video Dubbing Studio
     tab1_ctrl = create_tab1_video_dubbing(
         notebook,
         root=root,
         log_cb=log_fn,
         prog_var=prog_var,
-        on_voice_added=notify_voice_listeners
+        on_voice_added=notify_voice_listeners,
+        higgs_precision_var=higgs_precision,
     )
     voice_listeners.append(tab1_ctrl["update_voices"])
 
@@ -71,7 +75,8 @@ def create_app():
         prog_var=prog_var,
         status_lbl=status_lbl,
         vram_lbl=vram_lbl,
-        on_voice_added=notify_voice_listeners
+        on_voice_added=notify_voice_listeners,
+        higgs_precision_var=higgs_precision,
     )
     voice_listeners.append(tab2_ctrl["update_voices"])
 

@@ -10,11 +10,13 @@ Procedural component managing Tab 2:
 import tkinter as tk
 from tkinter import ttk
 
+from modules.config import HIGGS_PRECISIONS
 from modules.gui.tab2_single_text import create_tab2_single_text
 from modules.gui.tab2_multi_file import create_tab2_multi_file
 
 
-def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=None, status_lbl=None, vram_lbl=None, on_voice_added=None):
+def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=None, status_lbl=None,
+                               vram_lbl=None, on_voice_added=None, higgs_precision_var=None):
     """
     Creates and manages the Tab 2 host container with the mode switcher.
     """
@@ -65,6 +67,12 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
     clone_combo.current(0)
     clone_combo.pack(side="left")
 
+    if higgs_precision_var is None:
+        higgs_precision_var = tk.StringVar(master=root, value="NF4")
+    ttk.Label(tab2_mode_f, text="Higgs Precision").pack(side="left", padx=(12, 4))
+    ttk.Combobox(tab2_mode_f, textvariable=higgs_precision_var, values=HIGGS_PRECISIONS,
+                 width=6, state="readonly").pack(side="left")
+
     def get_clone_model():
         return clone_models[clone_combo.get()]
 
@@ -76,6 +84,7 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
         prog_var=prog_var,
         on_voice_added=on_voice_added,
         get_clone_model=get_clone_model,
+        get_higgs_precision=higgs_precision_var.get,
     )
 
     multi_ctrl = create_tab2_multi_file(
@@ -86,6 +95,7 @@ def create_tab2_narration_host(parent_notebook, root, log_cb=print, prog_var=Non
         status_lbl=status_lbl,
         vram_lbl=vram_lbl,
         get_clone_model=get_clone_model,
+        get_higgs_precision=higgs_precision_var.get,
     )
 
     # Pack single mode by default

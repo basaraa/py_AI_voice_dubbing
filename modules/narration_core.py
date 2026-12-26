@@ -20,7 +20,7 @@ from modules.audio_utils import (
     get_audio_duration,
     validate_dubbing_reference,
 )
-from modules.tts import DynamicDubbingEngine
+from modules.tts import DynamicDubbingEngine, tts_cache_engine
 
 
 def synthesize_narration_to_mp3(
@@ -36,6 +36,7 @@ def synthesize_narration_to_mp3(
     cancel_check=None,
     log_prefix="[Narration]",
     clone_model="higgs",
+    higgs_precision="NF4",
 ):
     """
     Synthesizes a list of sentence items into a single normalized 160 kbps MP3 file.
@@ -117,6 +118,7 @@ def synthesize_narration_to_mp3(
                         log_cb=log_cb,
                         explicit_voice=v_id,
                         explicit_engine=synthesis_engine,
+                        higgs_precision=higgs_precision,
                         speed=speed_val
                     )
                     if os.path.exists(tmp_piece) and os.path.getsize(tmp_piece) > 1000:
@@ -131,7 +133,8 @@ def synthesize_narration_to_mp3(
                         except OSError:
                             pass
             else:
-                voice_sig = f"[{synthesis_engine}:{cache_voice}:{speed_val}:{lang_code}]"
+                cache_engine = tts_cache_engine(synthesis_engine, higgs_precision)
+                voice_sig = f"[{cache_engine}:{cache_voice}:{speed_val}:{lang_code}]"
                 cache_content = f"{voice_sig}\n{chunk_text}".strip()
                 cache_hash = hashlib.md5(cache_content.encode("utf-8")).hexdigest()[:16]
 
@@ -164,6 +167,7 @@ def synthesize_narration_to_mp3(
                         log_cb=log_cb,
                         explicit_voice=v_id,
                         explicit_engine=synthesis_engine,
+                        higgs_precision=higgs_precision,
                         speed=speed_val
                     )
                     try:

@@ -177,6 +177,15 @@ def test_batch_export_depends_on_actual_assignments_instead_of_analysis_controls
                                        clone_model="higgs", subtitle_mtime=srt.stat().st_mtime))
         subs.save_project(project, path)
         assert subs.is_batch_video_up_to_date(video, srt, "cs", settings=settings)
+        assert not subs.is_batch_video_up_to_date(video, srt, "cs", higgs_precision="BF16")
+        assert subs.batch_export_reason(project, srt, "cs", "BF16") == "Higgs precision changed"
+        project["dub_export"]["higgs_precision"] = "BF16"
+        subs.save_project(project, path)
+        assert subs.is_batch_video_up_to_date(video, srt, "cs", higgs_precision="BF16")
+        assert not subs.is_batch_video_up_to_date(video, srt, "cs", higgs_precision="NF4")
+        project["dub_export"]["higgs_precision"] = None
+        subs.save_project(project, path)
+        assert subs.is_batch_video_up_to_date(video, srt, "cs", higgs_precision="BF16")
         loaded = subs.load_or_init_project(str(video), path)
         loaded["subtitles"][0]["regenerate_dub"] = True
         subs.save_project(loaded, path)

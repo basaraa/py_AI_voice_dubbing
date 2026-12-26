@@ -28,7 +28,7 @@ import sounddevice as sd
 from modules.ai_worker import analyze, run_job
 from modules.config import (
     SCRIPT_DIR, VOICES_DIR, SPEAKER_PROFILES_DIR, PROFILES_META_FILE,
-    SAMPLE_RATE, SUPERTONIC_MALE_RANKED
+    SAMPLE_RATE, SUPERTONIC_MALE_RANKED, HIGGS_PRECISIONS
 )
 from modules.audio_utils import (
     run_cmd, format_timestamp_srt, scan_voices_directory,
@@ -56,7 +56,7 @@ from modules.mixer import (
     apply_studio_vocal_clarity, fit_audio_strictly_to_slot, dub_audio_problem,
     mix_and_export_video
 )
-from modules.tts import DynamicDubbingEngine, play_any_voice_sample, validate_tts_language
+from modules.tts import DynamicDubbingEngine, play_any_voice_sample, tts_cache_engine, validate_tts_language
 
 
 DEFAULT_DUBBING_ENGINES = {"Supertonic (Local)": "supertonic", "Edge-TTS (Online)": "edge"}
@@ -68,7 +68,8 @@ CLONE_ENGINES = {
 }
 
 
-def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None, on_voice_added=None):
+def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None, on_voice_added=None,
+                              higgs_precision_var=None):
     tab_dubbing = ttk.Frame(parent_notebook)
     parent_notebook.add(tab_dubbing, text=" 🎬 1. Video Dubbing Studio (Supertonic, Edge & Clone) ")
 
@@ -224,8 +225,14 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     voice_settings.grid(row=6, column=1, columnspan=2, sticky="w", pady=3)
     ttk.Label(voice_settings, text="Clone Model").pack(side="left")
     clone_var = tk.StringVar(value="Higgs TTS 3")
-    clone_combo = ttk.Combobox(voice_settings, textvariable=clone_var, width=36, state="readonly")
+    clone_combo = ttk.Combobox(voice_settings, textvariable=clone_var, width=28, state="readonly")
     clone_combo.pack(side="left", padx=(4, 12))
+
+    if higgs_precision_var is None:
+        higgs_precision_var = tk.StringVar(master=root, value="NF4")
+    ttk.Label(voice_settings, text="Higgs Precision").pack(side="left")
+    ttk.Combobox(voice_settings, textvariable=higgs_precision_var, values=HIGGS_PRECISIONS,
+                 width=6, state="readonly").pack(side="left", padx=(4, 12))
 
     recursive_scan_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(voice_settings, text="Recursive Scan", variable=recursive_scan_var,
@@ -283,6 +290,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         if default == "Clone Character Voices":
             return clone, clone
         return (DEFAULT_DUBBING_ENGINES | CLONE_ENGINES)[default], clone
+
+    def synthesis_settings():
+        return lang_combo.get().strip(), *selected_engines(), higgs_precision_var.get()
 
     update_engine_options()
 
@@ -594,6 +604,20 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         refresh_subtitle_table()
         log(f"[Character] Voice successfully assigned to character: {chosen}")
 
+    def preview_voice(chosen):
+        language, _, clone_model, precision = synthesis_settings()
+
+        def worker():
+            try:
+                ok, msg = play_any_voice_sample(chosen, target_lang=language, log_cb=log,
+                                                clone_model=clone_model, higgs_precision=precision)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            if not ok:
+                root.after(0, messagebox.showwarning, "Voice Preview", msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def play_speaker_voice_preview():
         chosen = spk_voice_combo.get()
         if not chosen:
@@ -605,9 +629,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         if not chosen:
             messagebox.showinfo("Info", "Select a voice in the dropdown to listen to a preview.")
             return
-        ok, msg = play_any_voice_sample(chosen, target_lang=lang_combo.get().strip(), log_cb=log)
-        if not ok:
-            messagebox.showwarning("Notice", msg)
+        preview_voice(chosen)
 
     def play_speaker_original_clip():
         sel = spk_tree.selection()
@@ -1040,9 +1062,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         if not chosen:
             messagebox.showinfo("Voice", "Please select a voice from the dropdown list.")
             return
-        ok, msg = play_any_voice_sample(chosen, target_lang=lang_combo.get().strip(), log_cb=log)
-        if not ok:
-            messagebox.showwarning("Warning", msg)
+        preview_voice(chosen)
 
     ttk.Button(sub_toolbar, text="▶ Test", width=7, command=play_sub_voice_preview).pack(side="left", padx=2)
     ttk.Button(sub_toolbar, text="✓ Apply to Selected", style="Accent.TButton", command=assign_voice_to_selected_subtitles).pack(side="left", padx=3)
@@ -1428,7 +1448,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 batch_dub_btn.config(state="normal")
                 cancel_btn.config(state="disabled")
 
-    def process_dub(is_batch=False, engine_selection=None, verify=False, check_only=False):
+    def process_dub(engine_selection, is_batch=False, verify=False, check_only=False):
         """In check-only mode return None for a cache miss, False for a job failure."""
         tts_engine = None
         try:
@@ -1444,7 +1464,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 cancel_btn.config(state="normal")
                 dub_state["cancel_requested"] = False
 
-            tgt_lang, dub_engine, clone_engine = engine_selection or (lang_combo.get().strip(), *selected_engines())
+            tgt_lang, dub_engine, clone_engine, higgs_precision = engine_selection
             validate_tts_language(dub_engine, tgt_lang)
             validate_tts_language(clone_engine, tgt_lang)
             dub_state["data"]["target_lang"] = tgt_lang
@@ -1534,7 +1554,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                             _voice_key += f":{transcript.stat().st_mtime_ns}"
                     else:
                         _voice_key = "default"
-                    cache_sig = f"[{act_engine}:{tgt_lang}:{_voice_key}:{allocated_time:.6f}]\n{text}".strip()
+                    cache_engine = tts_cache_engine(act_engine, higgs_precision)
+                    cache_sig = f"[{cache_engine}:{tgt_lang}:{_voice_key}:{allocated_time:.6f}]\n{text}".strip()
                 else:
                     cache_sig = f"[{act_engine}:{_voice_key}]\n{text}".strip()
                 # Never overwrite the shared cache for another occurrence of the same words.
@@ -1596,7 +1617,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                         _, persona_eq = tts_engine.generate_speech(
                             text=text, spk_id=spk, ref_voice_wav=act_ref_wav,
                             output_wav_path=raw_wav, target_duration=allocated_time,
-                            log_cb=log, explicit_voice=act_voice, explicit_engine=act_engine
+                            log_cb=log, explicit_voice=act_voice, explicit_engine=act_engine,
+                            higgs_precision=higgs_precision,
                         )
                         problem = dub_audio_problem(raw_wav, text)
                         if not problem:
@@ -1709,6 +1731,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             dub_state["data"]["dub_export"] = {
                 "filename": out_video.name, "language": tgt_lang, "engine": dub_engine,
                 "clone_model": clone_engine, "subtitle_mtime": subtitle_mtime,
+                "higgs_precision": higgs_precision if any(
+                    item["synthesis_voice"][0] == "higgs" for item in subtitles
+                ) else None,
                 "voice_assignments": voice_assignment_signature(dub_state["data"]),
             }
             save_project(dub_state["data"], dub_state["proj_file"])
@@ -1821,10 +1846,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         s = sub_entry.get().strip()
         process_analyze(v, settings, srt_p=s, is_batch=False, force_re=force_re)
 
-    def task_dub():
-        process_dub(is_batch=False, verify=verify_dubs_var.get())
-
-    def task_batch_dub(settings, force_re):
+    def task_batch_dub(settings, force_re, engine_selection):
         try:
             verify = verify_dubs_var.get()
             verified_count = repaired_count = 0
@@ -1835,8 +1857,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 folder_to_scan = SCRIPT_DIR
 
             log(f"[Batch] Scanning folder: {folder_to_scan}")
-            tgt_lang = lang_combo.get().strip()
-            default_engine, clone_engine = selected_engines()
+            tgt_lang, default_engine, clone_engine, higgs_precision = engine_selection
             pairs = scan_directory_for_video_pairs(folder_to_scan, target_lang=tgt_lang)
 
             if not pairs and folder_to_scan != SCRIPT_DIR:
@@ -1871,7 +1892,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
                 # Check: if video is already dubbed and .srt is unchanged, skip
                 if not verify and not force_re and is_batch_video_up_to_date(
-                        vid_file, sub_file, tgt_lang, default_engine, clone_engine, settings):
+                        vid_file, sub_file, tgt_lang, default_engine, clone_engine, settings, higgs_precision):
                     log(f"[Batch] ({b_idx + 1}/{total_videos}) Video {os.path.basename(vid_file)} already up to date (.srt unchanged). Skipping.")
                     completed_count += 1
                     continue
@@ -1892,7 +1913,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                 check_existing = False
                 if verify and not force_re:
                     init_project_state(vid_file)
-                    reason = batch_export_reason(dub_state["data"], sub_file, tgt_lang)
+                    reason = batch_export_reason(dub_state["data"], sub_file, tgt_lang, higgs_precision)
                     if reason:
                         log(f"[Check] Export required: {reason}.")
                     else:
@@ -1902,8 +1923,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
                 if check_existing:
                     log(f"[Check] Verifying cached dialogue for {os.path.basename(vid_file)}...")
-                    checked = process_dub(is_batch=True, engine_selection=(tgt_lang, default_engine, clone_engine),
-                                          verify=True, check_only=True)
+                    checked = process_dub(engine_selection, is_batch=True, verify=True, check_only=True)
                     if dub_state["cancel_requested"]:
                         break
                     if checked is False:
@@ -1924,7 +1944,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
                     raise RuntimeError(f"Analysis failed for {os.path.basename(vid_file)}. See the log for details.")
 
                 # Step 2: Speech Synthesis & Video Export
-                ok_dub = process_dub(is_batch=True, engine_selection=(tgt_lang, default_engine, clone_engine), verify=verify)
+                ok_dub = process_dub(engine_selection, is_batch=True, verify=verify)
                 if dub_state["cancel_requested"]:
                     break
                 if not ok_dub:
@@ -2001,16 +2021,18 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to delete project file: {e}")
 
-    def start_analysis_task(task):
+    def start_analysis_task(task, *extra):
         settings = analysis_settings()
         force_re = force_reanalyze_var.get()
         force_reanalyze_var.set(False)
-        threading.Thread(target=task, args=(settings, force_re), daemon=True).start()
+        threading.Thread(target=task, args=(settings, force_re, *extra), daemon=True).start()
 
     reset_proj_btn.config(command=reset_project_memory)
     analyze_btn.config(command=lambda: start_analysis_task(task_analyze))
-    dub_btn.config(command=lambda: threading.Thread(target=task_dub, daemon=True).start())
-    batch_dub_btn.config(command=lambda: start_analysis_task(task_batch_dub))
+    dub_btn.config(command=lambda: threading.Thread(
+        target=process_dub, args=(synthesis_settings(),), kwargs={"verify": verify_dubs_var.get()}, daemon=True
+    ).start())
+    batch_dub_btn.config(command=lambda: start_analysis_task(task_batch_dub, synthesis_settings()))
     cancel_btn.config(command=lambda: dub_state.update({"cancel_requested": True}))
     export_work_btn.config(command=handle_export_work)
     import_work_btn.config(command=handle_import_work)

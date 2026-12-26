@@ -256,7 +256,14 @@ def voice_assignment_signature(project):
     return hashlib.sha256(json.dumps([assignments, voices], sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def batch_export_reason(project, sub_path, target_lang):
+def _higgs_precision_changed(export, precision):
+    """Older Higgs exports used NF4. New exports store None when no line used Higgs."""
+    legacy = "NF4" if "higgs" in (export.get("engine"), export.get("clone_model")) else None
+    previous = export.get("higgs_precision", legacy)
+    return previous is not None and previous != precision
+
+
+def batch_export_reason(project, sub_path, target_lang, higgs_precision="NF4"):
     """Return why a cache check alone cannot confirm an existing dialogue mix."""
     export = project.get("dub_export") or {}
     if not project.get("steps_completed", {}).get("final_export", bool(export)):
@@ -267,6 +274,8 @@ def batch_export_reason(project, sub_path, target_lang):
         return "Redub requested"
     if export.get("language", project.get("target_lang", target_lang)) != target_lang:
         return "Target language changed"
+    if _higgs_precision_changed(export, higgs_precision):
+        return "Higgs precision changed"
     signature = export.get("voice_assignments")
     if signature and signature != voice_assignment_signature(project):
         return "Voice assignments changed"
@@ -283,7 +292,8 @@ def batch_export_reason(project, sub_path, target_lang):
 
 
 def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
-                              default_engine="supertonic", clone_engine="higgs", settings=None):
+                              default_engine="supertonic", clone_engine="higgs", settings=None,
+                              higgs_precision="NF4"):
     """
     Checks whether a video has already been successfully dubbed and exported,
     and ensures the .srt subtitle file has not been modified since the export.
@@ -318,6 +328,7 @@ def is_batch_video_up_to_date(vid_path, sub_path, target_lang,
             and export.get("language") == target_lang
             and export.get("engine") == default_engine
             and export.get("clone_model") == clone_engine
+            and not _higgs_precision_changed(export, higgs_precision)
             and os.path.isfile(sub_path)
             and export.get("subtitle_mtime") == os.path.getmtime(sub_path)
         )

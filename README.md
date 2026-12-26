@@ -217,6 +217,10 @@ voice_dub/
 
 ## 📖 Usage Guide
 
+### Higgs precision
+
+Both tabs share the **Higgs Precision** selector next to **Clone Model**. Choose **NF4** (4-bit, default) for lower GPU memory use or **BF16** (16-bit) on a compatible NVIDIA GPU with enough free memory. CPU inference always uses BF16. The selection applies to the next preview or generation job and stays fixed throughout a batch. Higgs keeps separate cached recordings for each precision. Existing CUDA recordings remain available under NF4.
+
 ### Tab 1: Video Dubbing Workflow
 
 1. **Select Video File**:

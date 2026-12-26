@@ -77,6 +77,7 @@ else:
         pass
 
 SAMPLE_RATE = 24000
+HIGGS_PRECISIONS = ("NF4", "BF16")
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VOICES_DIR = os.path.join(SCRIPT_DIR, "voices")
 SPEAKER_PROFILES_DIR = os.path.join(SCRIPT_DIR, "speaker_profiles")

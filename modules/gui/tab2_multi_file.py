@@ -98,7 +98,7 @@ def scan_target_files(directory, recursive=False):
 
 
 def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, status_lbl=None, vram_lbl=None,
-                           get_clone_model=lambda: "higgs"):
+                           get_clone_model=lambda: "higgs", get_higgs_precision=lambda: "NF4"):
     """
     Procedurally creates and configures the Multi-File Dubbing UI inside parent_frame.
     """
@@ -228,10 +228,11 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
         language = lang_combo.get().split()[0]
         info = state["voice_map"].get(chosen)
         clone_model = get_clone_model()
+        precision = get_higgs_precision()
 
         def worker():
             try:
-                ok, msg = play_any_voice_sample(chosen, language, log_cb, info, clone_model)
+                ok, msg = play_any_voice_sample(chosen, language, log_cb, info, clone_model, precision)
             except Exception as exc:
                 ok, msg = False, str(exc)
             if not ok:
@@ -634,9 +635,10 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
         state["cancel_requested"] = False
         state["is_generating"] = True
 
-        threading.Thread(target=run_generation_task, args=(enabled_files, get_clone_model()), daemon=True).start()
+        settings = (enabled_files, get_clone_model(), get_higgs_precision())
+        threading.Thread(target=run_generation_task, args=settings, daemon=True).start()
 
-    def run_generation_task(files_to_dub, clone_model):
+    def run_generation_task(files_to_dub, clone_model, higgs_precision):
         lang_code = lang_combo.get().split()[0].lower()
         speed = speed_combo.get().strip() or "1.0"
         disable_chunks = disable_chunks_var.get()
@@ -687,6 +689,7 @@ def create_tab2_multi_file(parent_frame, root, log_cb=print, prog_var=None, stat
                     cancel_check=lambda: state["cancel_requested"],
                     log_prefix="[Multi-Dub]",
                     clone_model=clone_model,
+                    higgs_precision=higgs_precision,
                 )
 
                 if cancelled:

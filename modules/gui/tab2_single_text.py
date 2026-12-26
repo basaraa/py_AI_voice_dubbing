@@ -31,7 +31,7 @@ from modules.narration_core import synthesize_narration_to_mp3
 
 
 def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_voice_added=None,
-                            get_clone_model=lambda: "higgs"):
+                            get_clone_model=lambda: "higgs", get_higgs_precision=lambda: "NF4"):
     """
     Procedurally creates the Single Text Narration UI inside parent_frame.
     """
@@ -118,10 +118,11 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
         language = narr_lang_combo.get().split()[0]
         info = voice_mapping_tab2.get(chosen)
         clone_model = get_clone_model()
+        precision = get_higgs_precision()
 
         def worker():
             try:
-                ok, msg = play_any_voice_sample(chosen, language, log_cb, info, clone_model)
+                ok, msg = play_any_voice_sample(chosen, language, log_cb, info, clone_model, precision)
             except Exception as exc:
                 ok, msg = False, str(exc)
             if not ok:
@@ -366,6 +367,7 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
         settings = (
             list(narr_phrases), narr_lang_combo.get().split()[0].lower(),
             speed_combo.get().strip() or "1.0", disable_chunks_var.get(), get_clone_model(),
+            get_higgs_precision(),
         )
         threading.Thread(target=task_generate_narration, args=settings, daemon=True).start()
 
@@ -385,7 +387,7 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
         safe_engine = re.sub(r"[^\w\-]+", "_", engine_name).strip("_") or "tts"
         return f"{safe_voice}_{safe_engine}_{lang_code}"
 
-    def task_generate_narration(sentences, lang_code, speed, disable_chunks, clone_model):
+    def task_generate_narration(sentences, lang_code, speed, disable_chunks, clone_model, higgs_precision):
         try:
             log_cb(f"[Narration] Starting multi-voice narration ({len(sentences)} sentences, Language: {lang_code})...")
 
@@ -410,6 +412,7 @@ def create_tab2_single_text(parent_frame, root, log_cb=print, prog_var=None, on_
                 cancel_check=lambda: narr_state["cancel_requested"],
                 log_prefix="[Narration]",
                 clone_model=clone_model,
+                higgs_precision=higgs_precision,
             )
 
             if cancelled:
