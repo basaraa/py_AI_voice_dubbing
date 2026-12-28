@@ -180,82 +180,87 @@ def dialogue_samples(audio_path, segments, vad, extract, resample, log):
     """Read bounded ten-second windows shared by nearby subtitle lines."""
     model, whisper = load_detectors(log)
     samples = []
-    with sf.SoundFile(audio_path) as source:
-        duration = len(source) / source.samplerate
-        offset = None
-        order = sorted(range(len(segments)), key=lambda j: segments[j]["start"])
-        for pos, i in enumerate(order):
-            if pos and pos % 100 == 0:
-                log(f"[Dialogue] Checked {pos}/{len(order)} subtitle lines.")
-            line = segments[i]
-            start, end = max(0., float(line["start"])), min(duration, float(line["end"]))
-            # Do not use the same boundary words to identify two consecutive cues.
-            if pos:
-                previous = float(segments[order[pos-1]]["end"])
-                if start < previous < end:
-                    start = (start + previous) / 2
-            if pos + 1 < len(order):
-                following = float(segments[order[pos+1]]["start"])
-                if start < following < end:
-                    end = (end + following) / 2
-            if end - start < .18 or ("text" in line and not spoken_text(line["text"])):
-                continue
-            if offset is None or end > offset + WINDOW:
-                offset = max(0., min(start - .3, duration - WINDOW))
-                audio = read_window(source, offset, resample)
-                labels = words = None
-                checked = False
-                conflicts = set()
-                if model is not None:
+    try:
+        with sf.SoundFile(audio_path) as source:
+            duration = len(source) / source.samplerate
+            offset = None
+            order = sorted(range(len(segments)), key=lambda j: segments[j]["start"])
+            for pos, i in enumerate(order):
+                if pos and pos % 100 == 0:
+                    log(f"[Dialogue] Checked {pos}/{len(order)} subtitle lines.")
+                line = segments[i]
+                start, end = max(0., float(line["start"])), min(duration, float(line["end"]))
+                # Do not use the same boundary words to identify two consecutive cues.
+                if pos:
+                    previous = float(segments[order[pos-1]]["end"])
+                    if start < previous < end:
+                        start = (start + previous) / 2
+                if pos + 1 < len(order):
+                    following = float(segments[order[pos+1]]["start"])
+                    if start < following < end:
+                        end = (end + following) / 2
+                if end - start < .18 or ("text" in line and not spoken_text(line["text"])):
+                    continue
+                if offset is None or end > offset + WINDOW:
+                    offset = max(0., min(start - .3, duration - WINDOW))
+                    audio = read_window(source, offset, resample)
+                    labels = words = None
+                    checked = False
+                    conflicts = set()
+                    if model is not None:
+                        try:
+                            labels = speaker_frames(model, audio)
+                            conflicts = {pair for code, pair in PAIRS.items()
+                                         if np.count_nonzero(labels == code) * WINDOW >= .12 * len(labels)}
+                        except Exception as exc:
+                            log(f"[Dialogue] Segmentation failed ({exc}). Continuing without it.")
+                            model = None
+                turns = clean_turns(labels, start - offset, min(end - offset, WINDOW))
+                if not turns:
+                    continue
+                if whisper is not None and not checked and (end-start >= .6 or len(turns) > 1):
+                    checked = True
                     try:
-                        labels = speaker_frames(model, audio)
-                        conflicts = {pair for code, pair in PAIRS.items()
-                                     if np.count_nonzero(labels == code) * WINDOW >= .12 * len(labels)}
+                        words = recognize_words(whisper, audio, log)
                     except Exception as exc:
-                        log(f"[Dialogue] Segmentation failed ({exc}). Continuing without it.")
-                        model = None
-            turns = clean_turns(labels, start - offset, min(end - offset, WINDOW))
-            if not turns:
-                continue
-            if whisper is not None and not checked and (end-start >= .6 or len(turns) > 1):
-                checked = True
-                try:
-                    words = recognize_words(whisper, audio, log)
-                except Exception as exc:
-                    log(f"[Dialogue] Word verification failed ({exc}). Using acoustic evidence only.")
-                    whisper = None
-            choice = select_turn(turns, words)
-            solo = len({t[2] for t in turns}) == 1
-            # Missing word timestamps do not rule out speech. Keep solo VAD
-            # evidence available for matching, never as a strong reference.
-            if choice is None and solo and (vad is not None or labels is not None):
-                choice = select_turn(turns, None)
-            if choice is None:
-                continue
-            _, who, ranges, count, confidence = choice
-            if solo and who:
-                # Retain the full solo turn across pauses and unaligned words.
-                ranges = [(a, b) for a, b, _ in turns]
-            clip = np.concatenate([audio[round(a*RATE):round(b*RATE)] for a, b in ranges])[:5*RATE]
-            clip, _, ratio = extract(clip, RATE, vad_model=vad)
-            seconds = len(clip) / RATE
-            if seconds < .18 or ratio <= 0 or np.mean(clip**2) < 1e-7:
-                continue
-            verified = count >= 3 and confidence >= .75
-            acoustic = whisper is None and (labels is not None or vad is not None)
-            reliable = seconds >= 1.5 and (ratio >= .70 or vad is None) and (verified or acoustic)
-            # Do not let competing solo voices in a single cue train a profile.
-            if not solo:
-                reliable = False
-            line.update(speech_ratio=float(ratio), speech_seconds=seconds,
-                        verified_words=count, word_confidence=confidence)
-            samples.append(dict(index=i, clip=clip.copy(), seconds=seconds, strong=reliable,
-                                eligible=(confidence >= .6 or acoustic) and seconds >= .6
-                                and (vad is None or ratio >= .4)
-                                and solo,
-                                solo=solo, window=offset, who=who, conflicts=conflicts))
-    log(f"[Dialogue] {len(samples)} usable lines, {sum(s['strong'] for s in samples)} clean references.")
-    return samples
+                        log(f"[Dialogue] Word verification failed ({exc}). Using acoustic evidence only.")
+                        whisper = None
+                choice = select_turn(turns, words)
+                solo = len({t[2] for t in turns}) == 1
+                # Missing word timestamps do not rule out speech. Keep solo VAD
+                # evidence available for matching, never as a strong reference.
+                if choice is None and solo and (vad is not None or labels is not None):
+                    choice = select_turn(turns, None)
+                if choice is None:
+                    continue
+                _, who, ranges, count, confidence = choice
+                if solo and who:
+                    # Retain the full solo turn across pauses and unaligned words.
+                    ranges = [(a, b) for a, b, _ in turns]
+                clip = np.concatenate([audio[round(a*RATE):round(b*RATE)] for a, b in ranges])[:5*RATE]
+                clip, _, ratio = extract(clip, RATE, vad_model=vad)
+                seconds = len(clip) / RATE
+                if seconds < .18 or ratio <= 0 or np.mean(clip**2) < 1e-7:
+                    continue
+                verified = count >= 3 and confidence >= .75
+                acoustic = whisper is None and (labels is not None or vad is not None)
+                reliable = seconds >= 1.5 and (ratio >= .70 or vad is None) and (verified or acoustic)
+                # Do not let competing solo voices in a single cue train a profile.
+                if not solo:
+                    reliable = False
+                line.update(speech_ratio=float(ratio), speech_seconds=seconds,
+                            verified_words=count, word_confidence=confidence)
+                samples.append(dict(index=i, clip=clip.copy(), seconds=seconds, strong=reliable,
+                                    eligible=(confidence >= .6 or acoustic) and seconds >= .6
+                                    and (vad is None or ratio >= .4)
+                                    and solo,
+                                    solo=solo, window=offset, who=who, conflicts=conflicts))
+        log(f"[Dialogue] {len(samples)} usable lines, {sum(s['strong'] for s in samples)} clean references.")
+        return samples
+    finally:
+        del model, whisper
+        from modules.audio_utils import clear_vram
+        clear_vram()
 
 
 def unit(vector):

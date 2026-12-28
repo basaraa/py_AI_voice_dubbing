@@ -106,6 +106,9 @@ def dispatch(job, args, state, log, progress=None):
     if job == "enhance":
         from modules.audio_utils import enhance_speech_deepfilternet
         return enhance_speech_deepfilternet(log_cb=log, **args)
+    if job == "separate":
+        from modules.audio_utils import separate_sources_chunked
+        return separate_sources_chunked(log_cb=log, **args)
     if job == "profile":
         from modules.diarization import create_speaker_profile_from_segments
         return create_speaker_profile_from_segments(log_cb=log, **args)

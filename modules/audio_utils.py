@@ -553,10 +553,14 @@ def extract_center_channel_for_diarization(video_path, output_audio_path, audio_
     ]
     try:
         run_cmd(cmd)
-        data, _ = sf.read(output_audio_path)
-        if len(data.shape) > 1:
-            data = np.mean(data, axis=1)
-        rms = float(np.sqrt(np.mean(np.square(data.astype(np.float32))))) if len(data) > 0 else 0.0
+        squares = 0.0
+        count = 0
+        with sf.SoundFile(output_audio_path) as src:
+            for block in src.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                mono = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
+                squares += float(np.sum(np.square(mono, dtype=np.float64)))
+                count += len(mono)
+        rms = float(np.sqrt(squares / count)) if count else 0.0
         if rms <= 1e-4:
             if os.path.exists(output_audio_path):
                 os.remove(output_audio_path)
@@ -573,9 +577,30 @@ def extract_center_channel_for_diarization(video_path, output_audio_path, audio_
         return None
 
 
+def _plan_audio_chunks(total_frames, sample_rate, chunk_seconds, overlap_seconds=0.0):
+    """Build contiguous [start, end) chunk ranges, merging a tiny final tail into the previous chunk."""
+    total = int(total_frames)
+    if total <= 0:
+        return []
+    step = max(int(sample_rate), int(round(float(chunk_seconds) * sample_rate)))
+    min_tail = max(int(sample_rate), int(round(float(overlap_seconds) * 2.0 * sample_rate)))
+    ranges = []
+    start = 0
+    while start < total:
+        end = min(total, start + step)
+        ranges.append((start, end))
+        start = end
+    if len(ranges) >= 2 and (ranges[-1][1] - ranges[-1][0]) < min_tail:
+        ranges[-2] = (ranges[-2][0], ranges[-1][1])
+        ranges.pop()
+    return ranges
+
+
 def enhance_speech_deepfilternet(input_wav, output_wav, log_cb=print):
     """
-    Optionally denoises speech for diarization using DeepFilterNet3 in 60s chunks.
+    Optionally denoises speech for diarization using DeepFilterNet3 in streamed 60s chunks.
+    Uses a short discarded context overlap on chunk edges to prevent resampling artifacts
+    and keeps RAM usage flat regardless of video length.
     Falls back gracefully to input_wav if DeepFilterNet3 is unavailable or fails.
     """
     if not input_wav or not os.path.exists(input_wav):
@@ -583,6 +608,7 @@ def enhance_speech_deepfilternet(input_wav, output_wav, log_cb=print):
 
     model = None
     df_state = None
+    tmp_out = output_wav + ".tmp"
     try:
         try:
             from modules.ai_runtime import torch
@@ -596,6 +622,7 @@ def enhance_speech_deepfilternet(input_wav, output_wav, log_cb=print):
                 ],
                 shell=False,
             )
+            from modules.ai_runtime import torch
             from df.enhance import enhance, init_df
 
         import scipy.signal
@@ -604,40 +631,66 @@ def enhance_speech_deepfilternet(input_wav, output_wav, log_cb=print):
         model, df_state, _ = init_df()
         target_sr = int(df_state.sr())
 
-        audio_data, sr = sf.read(input_wav)
-        if len(audio_data.shape) > 1:
-            audio_data = np.mean(audio_data, axis=1)
-        audio_data = audio_data.astype(np.float32)
+        with sf.SoundFile(input_wav) as src:
+            in_sr = int(src.samplerate)
+            total_frames = int(len(src))
+            chunks = _plan_audio_chunks(total_frames, in_sr, chunk_seconds=60.0, overlap_seconds=0.25)
+            if not chunks:
+                return input_wav
 
-        if int(sr) != target_sr:
-            g = math.gcd(target_sr, int(sr))
-            audio_data = scipy.signal.resample_poly(audio_data, target_sr // g, int(sr) // g).astype(np.float32)
+            ctx_in = int(round(0.25 * in_sr))
+            g_up = math.gcd(target_sr, in_sr)
+            up_to_target, down_to_target = target_sr // g_up, in_sr // g_up
+            g_back = math.gcd(in_sr, target_sr)
+            up_to_in, down_to_in = in_sr // g_back, target_sr // g_back
 
-        chunk_samples = int(target_sr * 60)
-        enhanced_chunks = []
-        for start in range(0, len(audio_data), chunk_samples):
-            chunk = audio_data[start:start + chunk_samples]
-            if len(chunk) == 0:
-                continue
-            chunk_tensor = torch.from_numpy(chunk).unsqueeze(0)
-            with torch.no_grad():
-                out_tensor = enhance(model, df_state, chunk_tensor)
-            enhanced_chunks.append(out_tensor.squeeze(0).cpu().numpy().astype(np.float32))
-            del chunk_tensor, out_tensor
+            with sf.SoundFile(tmp_out, mode="w", samplerate=in_sr, channels=1,
+                              format="WAV", subtype="PCM_16") as dst:
+                for in_start, in_end in chunks:
+                    read_start = max(0, in_start - ctx_in)
+                    read_end = min(total_frames, in_end + ctx_in)
+                    left_pad = in_start - read_start
+                    core_len = in_end - in_start
 
-        if not enhanced_chunks:
-            return input_wav
+                    src.seek(read_start)
+                    chunk = src.read(read_end - read_start, dtype="float32", always_2d=True)
+                    chunk = chunk.mean(axis=1) if chunk.shape[1] > 1 else chunk[:, 0]
+                    if len(chunk) == 0:
+                        continue
 
-        enhanced = np.concatenate(enhanced_chunks).astype(np.float32)
-        if int(sr) != target_sr:
-            g = math.gcd(int(sr), target_sr)
-            enhanced = scipy.signal.resample_poly(enhanced, int(sr) // g, target_sr // g).astype(np.float32)
+                    if in_sr != target_sr:
+                        chunk_df = scipy.signal.resample_poly(chunk, up_to_target, down_to_target).astype(np.float32)
+                    else:
+                        chunk_df = chunk
 
-        sf.write(output_wav, enhanced, int(sr))
+                    chunk_tensor = torch.from_numpy(chunk_df).unsqueeze(0)
+                    with torch.no_grad():
+                        out_tensor = enhance(model, df_state, chunk_tensor)
+                    enhanced_chunk = out_tensor.squeeze(0).cpu().numpy().astype(np.float32)
+                    del chunk_tensor, out_tensor, chunk_df, chunk
+
+                    if in_sr != target_sr:
+                        enhanced_chunk = scipy.signal.resample_poly(
+                            enhanced_chunk, up_to_in, down_to_in
+                        ).astype(np.float32)
+
+                    core = enhanced_chunk[left_pad : left_pad + core_len]
+                    if len(core) < core_len:
+                        core = np.pad(core, (0, core_len - len(core)), mode="constant")
+                    np.clip(core, -1.0, 1.0, out=core)
+                    dst.write(core)
+                    del enhanced_chunk, core
+
+        os.replace(tmp_out, output_wav)
         log_cb("[DeepFilterNet3] Speech enhancement complete for diarization.")
         return output_wav
     except Exception as e:
         log_cb(f"[DeepFilterNet3] Skipping enhancement ({e}). Using original speech track.")
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
         return input_wav
     finally:
         if model is not None:
@@ -646,36 +699,196 @@ def enhance_speech_deepfilternet(input_wav, output_wav, log_cb=print):
             del df_state
         clear_vram()
 
+
+def _cleanup_empty_demucs_dir(output_dir):
+    """Remove empty leftover htdemucs subdirectories created by older Demucs runs."""
+    demucs_root = Path(output_dir).resolve() / "htdemucs"
+    if not demucs_root.is_dir():
+        return
+    for entry in list(demucs_root.iterdir()):
+        if entry.is_dir():
+            try:
+                entry.rmdir()
+            except OSError:
+                pass
+    try:
+        demucs_root.rmdir()
+    except OSError:
+        pass
+
+
+def separate_sources_chunked(
+    audio_path,
+    output_dir,
+    log_cb=print,
+    chunk_seconds=300.0,
+    overlap_seconds=0.5,
+    context_seconds=4.0,
+    separator=None,
+):
+    """
+    Separates speech dialogue from background audio using HTDemucs in streamed chunks.
+    Keeps the Separator model loaded once, processes fixed-size windows with discarded
+    context padding plus a linear crossfade seam, avoids per-chunk rescaling, and writes
+    vocals.wav and bgm.wav incrementally to keep RAM usage flat on very long videos.
+    """
+    from modules.ai_runtime import DEVICE, torch
+    from demucs.audio import convert_audio
+
+    out_dir = Path(output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vocals_path = out_dir / "vocals.wav"
+    bgm_path = out_dir / "bgm.wav"
+    vocals_tmp = out_dir / "vocals.wav.tmp"
+    bgm_tmp = out_dir / "bgm.wav.tmp"
+
+    owns_separator = separator is None
+    log_cb("[Separation] Running HTDemucs (chunked streaming) to isolate dialogue and preserve background...")
+    clear_vram()
+
+    try:
+        if owns_separator:
+            from demucs.api import Separator
+            separator = Separator(
+                model="htdemucs",
+                device=DEVICE,
+                shifts=1,
+                split=True,
+                overlap=0.25,
+                jobs=1,
+            )
+
+        target_sr = int(separator.samplerate)
+        target_ch = int(separator.audio_channels)
+
+        with sf.SoundFile(audio_path) as src:
+            in_sr = int(src.samplerate)
+            total_frames = int(len(src))
+            if total_frames <= 0:
+                raise ValueError("Input audio for HTDemucs separation is empty.")
+
+            out_total = int(round(total_frames * target_sr / in_sr))
+            xfade_in = int(round(float(overlap_seconds) * in_sr))
+            xfade_out = int(round(float(overlap_seconds) * target_sr))
+            ctx_in = int(round(float(context_seconds) * in_sr))
+            chunks = _plan_audio_chunks(total_frames, in_sr, chunk_seconds, overlap_seconds)
+
+            prev_voc_tail = None
+            prev_bgm_tail = None
+            prev_xfade = 0
+            total_chunks = len(chunks)
+
+            with (
+                sf.SoundFile(str(vocals_tmp), mode="w", samplerate=target_sr, channels=target_ch,
+                             format="WAV", subtype="PCM_16") as voc_dst,
+                sf.SoundFile(str(bgm_tmp), mode="w", samplerate=target_sr, channels=target_ch,
+                             format="WAV", subtype="PCM_16") as bgm_dst,
+            ):
+                for idx, (in_core_start, in_core_end) in enumerate(chunks):
+                    is_last = idx == total_chunks - 1
+                    out_core_start = int(round(in_core_start * target_sr / in_sr))
+                    out_core_end = out_total if is_last else int(round(in_core_end * target_sr / in_sr))
+                    in_seg_end = in_core_end if is_last else min(total_frames, in_core_end + xfade_in)
+                    out_seg_end = out_total if is_last else min(out_total, out_core_end + xfade_out)
+                    core_out_len = out_core_end - out_core_start
+                    seg_out_len = out_seg_end - out_core_start
+                    actual_xfade = 0 if is_last else (out_seg_end - out_core_end)
+
+                    read_start = max(0, in_core_start - ctx_in)
+                    read_end = min(total_frames, in_seg_end + ctx_in)
+                    left_trim = out_core_start - int(round(read_start * target_sr / in_sr))
+
+                    if total_chunks > 1:
+                        log_cb(f"[Separation] Processing chunk {idx + 1}/{total_chunks}...")
+
+                    src.seek(read_start)
+                    raw_np = src.read(read_end - read_start, dtype="float32", always_2d=True)
+                    wav_t = torch.from_numpy(raw_np.T.copy())
+                    del raw_np
+                    wav_t = convert_audio(wav_t, in_sr, target_sr, target_ch)
+
+                    with torch.inference_mode():
+                        _, stems = separator.separate_tensor(wav_t, target_sr)
+                    del wav_t
+
+                    vocals_t = stems.pop("vocals")
+                    bgm_t = None
+                    for other_t in stems.values():
+                        bgm_t = other_t.clone() if bgm_t is None else (bgm_t + other_t)
+                    if bgm_t is None:
+                        bgm_t = torch.zeros_like(vocals_t)
+                    del stems
+
+                    voc_np = vocals_t.detach().cpu().numpy().astype(np.float32, copy=False)
+                    bgm_np = bgm_t.detach().cpu().numpy().astype(np.float32, copy=False)
+                    del vocals_t, bgm_t
+
+                    voc_seg = voc_np[:, left_trim : left_trim + seg_out_len]
+                    bgm_seg = bgm_np[:, left_trim : left_trim + seg_out_len]
+                    if voc_seg.shape[1] < seg_out_len:
+                        pad_w = seg_out_len - voc_seg.shape[1]
+                        voc_seg = np.pad(voc_seg, ((0, 0), (0, pad_w)), mode="constant")
+                        bgm_seg = np.pad(bgm_seg, ((0, 0), (0, pad_w)), mode="constant")
+                    del voc_np, bgm_np
+
+                    if prev_xfade > 0 and prev_voc_tail is not None:
+                        fade = np.linspace(0.0, 1.0, prev_xfade, dtype=np.float32)[None, :]
+                        voc_head = prev_voc_tail * (1.0 - fade) + voc_seg[:, :prev_xfade] * fade
+                        bgm_head = prev_bgm_tail * (1.0 - fade) + bgm_seg[:, :prev_xfade] * fade
+                        np.clip(voc_head, -1.0, 1.0, out=voc_head)
+                        np.clip(bgm_head, -1.0, 1.0, out=bgm_head)
+                        voc_dst.write(voc_head.T)
+                        bgm_dst.write(bgm_head.T)
+                        del voc_head, bgm_head, fade
+
+                    mid_voc = voc_seg[:, prev_xfade:core_out_len]
+                    mid_bgm = bgm_seg[:, prev_xfade:core_out_len]
+                    if mid_voc.shape[1] > 0:
+                        np.clip(mid_voc, -1.0, 1.0, out=mid_voc)
+                        np.clip(mid_bgm, -1.0, 1.0, out=mid_bgm)
+                        voc_dst.write(mid_voc.T)
+                        bgm_dst.write(mid_bgm.T)
+
+                    if not is_last and actual_xfade > 0:
+                        prev_voc_tail = voc_seg[:, core_out_len : core_out_len + actual_xfade].copy()
+                        prev_bgm_tail = bgm_seg[:, core_out_len : core_out_len + actual_xfade].copy()
+                        prev_xfade = actual_xfade
+                    else:
+                        prev_voc_tail = None
+                        prev_bgm_tail = None
+                        prev_xfade = 0
+
+                    del voc_seg, bgm_seg, mid_voc, mid_bgm
+                    clear_vram()
+
+        os.replace(vocals_tmp, vocals_path)
+        os.replace(bgm_tmp, bgm_path)
+        _cleanup_empty_demucs_dir(out_dir)
+        log_cb("[Separation] Done. Clean speech track and background audio (BGM & SFX) ready.")
+        return str(vocals_path), str(bgm_path)
+    except Exception:
+        for tmp_file in (vocals_tmp, bgm_tmp):
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
+        raise
+    finally:
+        if owns_separator and separator is not None:
+            del separator
+        clear_vram()
+
+
 def separate_sources(audio_path, output_dir, log_cb=print):
     """
     Separates speech dialogue from background music and sound effects using HTDemucs.
+    Runs inside a short-lived AI worker subprocess when called from the GUI so all RAM/VRAM
+    is returned to the OS immediately after separation completes.
     """
-    log_cb("[Separation] Running HTDemucs to isolate dialogue and preserve background...")
-    clear_vram()
-    cmd = [
-        sys.executable, "-m", "demucs.separate",
-        "-n", "htdemucs",
-        "--two-stems", "vocals",
-        "-j", "1",
-        "-o", output_dir,
-        audio_path
-    ]
-    run_cmd(cmd)
-    
-    base_name = os.path.splitext(os.path.basename(audio_path))[0]
-    demucs_out = os.path.join(output_dir, "htdemucs", base_name)
-    vocals_src = os.path.join(demucs_out, "vocals.wav")
-    no_vocals_src = os.path.join(demucs_out, "no_vocals.wav")
-    
-    bgm_path = os.path.join(output_dir, "bgm.wav")
-    vocals_path = os.path.join(output_dir, "vocals.wav")
-    
-    if os.path.exists(no_vocals_src):
-        os.replace(no_vocals_src, bgm_path)
-    if os.path.exists(vocals_src):
-        os.replace(vocals_src, vocals_path)
-        
-    clear_vram()
-    log_cb("[Separation] Done. Clean speech track and background audio (BGM & SFX) ready.")
-    return vocals_path, bgm_path
+    if os.environ.get("DUBBING_AI_WORKER") != "1":
+        from modules.ai_worker import run_job
+        vocals_path, bgm_path = run_job("separate", log_cb, audio_path=audio_path, output_dir=output_dir)
+        return vocals_path, bgm_path
+    return separate_sources_chunked(audio_path, output_dir, log_cb=log_cb)
 
