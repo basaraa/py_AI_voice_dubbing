@@ -20,7 +20,7 @@ import uuid
 import subprocess
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 import soundfile as sf
 import sounddevice as sd
@@ -43,7 +43,10 @@ from modules.diarization import (
     load_speaker_profiles_meta, save_speaker_profiles_meta, _safe_profile_path,
     assign_supertonic_voices_to_speakers,
     build_speakers_dict,
-    get_valid_voice_path, merge_continuous_subtitles
+    get_valid_voice_path, merge_continuous_subtitles,
+    absorb_speakers_into_previous,
+    assign_subtitles_to_speaker,
+    rename_speaker
 )
 from modules.subtitles import (
     parse_srt_file, split_text_into_sentences_list, create_project_structure,
@@ -96,15 +99,15 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
     # TAB 1: VIDEO DUBBING STUDIO
     # ==========================================================================
-    top_frame = ttk.LabelFrame(tab_dubbing, text=" 1. Input Files & Configuration ", padding=5)
-    top_frame.pack(fill="x", padx=10, pady=2)
+    top_frame = ttk.LabelFrame(tab_dubbing, text=" 1. Input Files & Configuration ", padding=4)
+    top_frame.pack(fill="x", padx=8, pady=(2, 1))
     top_frame.columnconfigure(0, weight=0)
     top_frame.columnconfigure(1, weight=1)
     top_frame.columnconfigure(2, weight=0)
 
-    ttk.Label(top_frame, text="Video/Audio:").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=2)
+    ttk.Label(top_frame, text="Video/Audio:").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=1)
     video_entry = ttk.Combobox(top_frame)
-    video_entry.grid(row=0, column=1, padx=(2, 4), pady=2, sticky="we")
+    video_entry.grid(row=0, column=1, padx=(2, 4), pady=1, sticky="we")
 
     def auto_load_matching_subtitles(v_path):
         if not v_path or not os.path.exists(v_path):
@@ -178,20 +181,16 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     video_entry.bind("<<ComboboxSelected>>", on_video_entry_change)
 
     vid_btn_box = ttk.Frame(top_frame)
-    vid_btn_box.grid(row=0, column=2, padx=(4, 0), pady=2, sticky="w")
+    vid_btn_box.grid(row=0, column=2, padx=(4, 0), pady=1, sticky="w")
     ttk.Button(vid_btn_box, text="Browse...", command=browse_video).pack(side="left")
     ttk.Label(vid_btn_box, text="Track:").pack(side="left", padx=(6, 2))
     audio_track_var = tk.StringVar(value="0: Default")
-    audio_track_combo = ttk.Combobox(vid_btn_box, textvariable=audio_track_var, values=["0: Default"], width=24, state="readonly")
+    audio_track_combo = ttk.Combobox(vid_btn_box, textvariable=audio_track_var, values=["0: Default"], width=22, state="readonly")
     audio_track_combo.pack(side="left", padx=(0, 2))
 
-    mode_var = tk.StringVar(value="EXISTING_SRT")
-    ttk.Radiobutton(top_frame, text="Mode A: Existing subtitles in target language (.srt/.ass)", variable=mode_var, value="EXISTING_SRT").grid(row=1, column=1, sticky="w", pady=1)
-    ttk.Radiobutton(top_frame, text="Mode B: No subtitles (auto-transcribe for translation)", variable=mode_var, value="NO_SRT").grid(row=2, column=1, sticky="w", pady=1)
-
-    ttk.Label(top_frame, text="Subtitles (.srt):").grid(row=3, column=0, sticky="w", padx=(0, 4), pady=2)
+    ttk.Label(top_frame, text="Subtitles (.srt):").grid(row=1, column=0, sticky="w", padx=(0, 4), pady=1)
     sub_entry = ttk.Entry(top_frame)
-    sub_entry.grid(row=3, column=1, padx=(2, 4), pady=2, sticky="we")
+    sub_entry.grid(row=1, column=1, padx=(2, 4), pady=1, sticky="we")
 
     def browse_sub():
         fn = filedialog.askopenfilename(filetypes=[("Subtitles", "*.srt *.ass")])
@@ -200,66 +199,60 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             sub_entry.insert(0, fn)
 
     sub_btn_box = ttk.Frame(top_frame)
-    sub_btn_box.grid(row=3, column=2, padx=(4, 0), pady=2, sticky="w")
+    sub_btn_box.grid(row=1, column=2, padx=(4, 0), pady=1, sticky="w")
     ttk.Button(sub_btn_box, text="Browse...", command=browse_sub).pack(side="left")
-    whisper_sub_btn = ttk.Button(sub_btn_box, text="🎙 Transcribe with Whisper", command=lambda: threading.Thread(target=task_transcribe_whisper, daemon=True).start())
+    whisper_sub_btn = ttk.Button(sub_btn_box, text="🎙 Whisper", command=lambda: threading.Thread(target=task_transcribe_whisper, daemon=True).start())
     whisper_sub_btn.pack(side="left", padx=(4, 0))
 
+    # Row 2: Mode A & B side-by-side + Dub/BG volume sliders
+    mode_var = tk.StringVar(value="EXISTING_SRT")
+    ttk.Label(top_frame, text="Mode:").grid(row=2, column=0, sticky="w", padx=(0, 4), pady=1)
+    mode_vol_frame = ttk.Frame(top_frame)
+    mode_vol_frame.grid(row=2, column=1, columnspan=2, sticky="we", pady=1)
+
+    ttk.Radiobutton(mode_vol_frame, text="Mode A: Existing (.srt/.ass)", variable=mode_var, value="EXISTING_SRT").pack(side="left", padx=(0, 8))
+    ttk.Radiobutton(mode_vol_frame, text="Mode B: Auto-transcribe", variable=mode_var, value="NO_SRT").pack(side="left", padx=(0, 14))
+
+    ttk.Label(mode_vol_frame, text="Dub Vol:").pack(side="left", padx=(4, 2))
+    dlg_vol_var = tk.DoubleVar(value=0.75)
+    dlg_scale = ttk.Scale(mode_vol_frame, from_=0.50, to=1.40, variable=dlg_vol_var, orient="horizontal", length=80)
+    dlg_scale.pack(side="left")
+    dlg_lbl = ttk.Label(mode_vol_frame, text="75%", width=4)
+    dlg_lbl.pack(side="left", padx=(2, 10))
+    dlg_scale.config(command=lambda v: dlg_lbl.config(text=f"{int(float(v)*100)}%"))
+
+    ttk.Label(mode_vol_frame, text="BG Vol:").pack(side="left", padx=(0, 2))
+    bg_vol_var = tk.DoubleVar(value=1.00)
+    bg_scale = ttk.Scale(mode_vol_frame, from_=0.50, to=1.40, variable=bg_vol_var, orient="horizontal", length=80)
+    bg_scale.pack(side="left")
+    bg_lbl = ttk.Label(mode_vol_frame, text="100%", width=5)
+    bg_lbl.pack(side="left", padx=(2, 4))
+    bg_scale.config(command=lambda v: bg_lbl.config(text=f"{int(float(v)*100)}%"))
+
+    # Row 3: Engines, language, gender/F0 profile, max characters
     settings_frame = ttk.Frame(top_frame)
-    settings_frame.grid(row=4, column=1, columnspan=2, sticky="w", pady=3)
+    settings_frame.grid(row=3, column=0, columnspan=3, sticky="w", pady=1)
 
-    ttk.Label(settings_frame, text="Default Engine:").pack(side="left", padx=(0, 2))
+    ttk.Label(settings_frame, text="Engine:").pack(side="left", padx=(0, 2))
     engine_var = tk.StringVar(value="Supertonic (Local)")
-    engine_combo = ttk.Combobox(settings_frame, textvariable=engine_var, width=29, state="readonly")
-    engine_combo.pack(side="left", padx=4)
+    engine_combo = ttk.Combobox(settings_frame, textvariable=engine_var, width=22, state="readonly")
+    engine_combo.pack(side="left", padx=(2, 6))
 
-    sep_var = tk.BooleanVar(value=True)
-    ttk.Checkbutton(settings_frame, text="Separate Audio (HTDemucs)", variable=sep_var).pack(side="left", padx=5)
-
-    ttk.Label(settings_frame, text="Language:").pack(side="left", padx=(8, 2))
-    lang_combo = ttk.Combobox(settings_frame, values=["cs", "sk", "ja", "en", "de", "pl"], width=5, state="readonly")
-    lang_combo.set("cs")
-    lang_combo.pack(side="left")
-
-    voice_settings = ttk.Frame(top_frame)
-    voice_settings.grid(row=6, column=1, columnspan=2, sticky="w", pady=3)
-    ttk.Label(voice_settings, text="Clone Model").pack(side="left")
+    ttk.Label(settings_frame, text="Clone:").pack(side="left", padx=(0, 2))
     clone_var = tk.StringVar(value="Higgs TTS 3")
-    clone_combo = ttk.Combobox(voice_settings, textvariable=clone_var, width=28, state="readonly")
-    clone_combo.pack(side="left", padx=(4, 12))
+    clone_combo = ttk.Combobox(settings_frame, textvariable=clone_var, width=18, state="readonly")
+    clone_combo.pack(side="left", padx=(2, 6))
 
     if higgs_precision_var is None:
         higgs_precision_var = tk.StringVar(master=root, value="NF4")
-    ttk.Label(voice_settings, text="Higgs Precision").pack(side="left")
-    ttk.Combobox(voice_settings, textvariable=higgs_precision_var, values=HIGGS_PRECISIONS,
-                 width=6, state="readonly").pack(side="left", padx=(4, 12))
+    ttk.Label(settings_frame, text="Higgs:").pack(side="left", padx=(0, 2))
+    ttk.Combobox(settings_frame, textvariable=higgs_precision_var, values=HIGGS_PRECISIONS,
+                 width=5, state="readonly").pack(side="left", padx=(2, 6))
 
-    recursive_scan_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(voice_settings, text="Recursive Scan", variable=recursive_scan_var,
-                    command=lambda: refresh_video_list()).pack(side="left")
-
-    keep_existing_dubs_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(
-        voice_settings,
-        text="Add AI dubbing (keep existing)",
-        variable=keep_existing_dubs_var,
-    ).pack(side="left", padx=(12, 0))
-
-    deepfilter_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(
-        voice_settings,
-        text="Clean Speech",
-        variable=deepfilter_var,
-    ).pack(side="left", padx=(12, 0))
-
-    dynamic_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(
-        voice_settings, text="Dynamic Characters", variable=dynamic_var,
-        command=lambda: max_spk_spin.configure(state="disabled" if dynamic_var.get() else "normal"),
-    ).pack(side="left", padx=(12, 0))
-
-    verify_dubs_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(voice_settings, text="Check Existing Dubs", variable=verify_dubs_var).pack(side="left", padx=(12, 0))
+    ttk.Label(settings_frame, text="Lang:").pack(side="left", padx=(0, 2))
+    lang_combo = ttk.Combobox(settings_frame, values=["cs", "sk", "ja", "en", "de", "pl"], width=4, state="readonly")
+    lang_combo.set("cs")
+    lang_combo.pack(side="left", padx=(2, 6))
 
     def update_engine_options():
         language = lang_combo.get()
@@ -296,10 +289,10 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
     update_engine_options()
 
-    ttk.Label(settings_frame, text="Gender / F0:").pack(side="left", padx=(8, 2))
+    ttk.Label(settings_frame, text="F0:").pack(side="left", padx=(0, 2))
     pitch_profile_var = tk.StringVar(value="Asia (China, Japan, Korea)")
-    pitch_combo = ttk.Combobox(settings_frame, textvariable=pitch_profile_var, values=["Asia (China, Japan, Korea)", "Western / Europe (US, EU)"], width=25, state="readonly")
-    pitch_combo.pack(side="left", padx=2)
+    pitch_combo = ttk.Combobox(settings_frame, textvariable=pitch_profile_var, values=["Asia (China, Japan, Korea)", "Western / Europe (US, EU)"], width=22, state="readonly")
+    pitch_combo.pack(side="left", padx=(2, 6))
 
     def on_pitch_profile_change(event=None):
         speakers = dub_state["data"].get("speakers", {})
@@ -313,71 +306,82 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
     pitch_combo.bind("<<ComboboxSelected>>", on_pitch_profile_change)
 
-    ttk.Label(settings_frame, text="Max Characters:").pack(side="left", padx=(10, 2))
-    max_spk_spin = ttk.Spinbox(settings_frame, from_=2, to=15, width=4)
+    ttk.Label(settings_frame, text="Max:").pack(side="left", padx=(0, 2))
+    max_spk_spin = ttk.Spinbox(settings_frame, from_=2, to=15, width=3)
     max_spk_spin.set(6)
     max_spk_spin.pack(side="left")
 
+    # Row 4: All boolean options on a single compact row
+    voice_settings = ttk.Frame(top_frame)
+    voice_settings.grid(row=4, column=0, columnspan=3, sticky="w", pady=1)
+
+    sep_var = tk.BooleanVar(value=True)
+    ttk.Checkbutton(voice_settings, text="Separate Audio (HTDemucs)", variable=sep_var).pack(side="left", padx=(0, 8))
+
+    deepfilter_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(voice_settings, text="Clean Speech", variable=deepfilter_var).pack(side="left", padx=(0, 8))
+
+    dynamic_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(
+        voice_settings, text="Dynamic Characters", variable=dynamic_var,
+        command=lambda: max_spk_spin.configure(state="disabled" if dynamic_var.get() else "normal"),
+    ).pack(side="left", padx=(0, 8))
+
     force_reanalyze_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(settings_frame, text="Force re-analyze characters", variable=force_reanalyze_var).pack(side="left", padx=8)
+    ttk.Checkbutton(voice_settings, text="Force re-analyze", variable=force_reanalyze_var).pack(side="left", padx=(0, 8))
 
-    vol_frame = ttk.Frame(top_frame)
-    vol_frame.grid(row=5, column=1, columnspan=2, sticky="w", pady=(3, 2))
+    keep_existing_dubs_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(voice_settings, text="Add AI dubbing", variable=keep_existing_dubs_var).pack(side="left", padx=(0, 8))
 
-    ttk.Label(vol_frame, text="Dubbing Volume:").pack(side="left", padx=(0, 2))
-    dlg_vol_var = tk.DoubleVar(value=0.75)
-    dlg_scale = ttk.Scale(vol_frame, from_=0.50, to=1.40, variable=dlg_vol_var, orient="horizontal", length=75)
-    dlg_scale.pack(side="left")
-    dlg_lbl = ttk.Label(vol_frame, text="75%")
-    dlg_lbl.pack(side="left", padx=(2, 10))
-    dlg_scale.config(command=lambda v: dlg_lbl.config(text=f"{int(float(v)*100)}%"))
+    verify_dubs_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(voice_settings, text="Check Existing Dubs", variable=verify_dubs_var).pack(side="left", padx=(0, 8))
 
-    ttk.Label(vol_frame, text="Background Volume:").pack(side="left", padx=(0, 2))
-    bg_vol_var = tk.DoubleVar(value=1.00)
-    bg_scale = ttk.Scale(vol_frame, from_=0.50, to=1.40, variable=bg_vol_var, orient="horizontal", length=75)
-    bg_scale.pack(side="left")
-    bg_lbl = ttk.Label(vol_frame, text="100%")
-    bg_lbl.pack(side="left", padx=(2, 10))
-    bg_scale.config(command=lambda v: bg_lbl.config(text=f"{int(float(v)*100)}%"))
+    recursive_scan_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(voice_settings, text="Recursive Scan", variable=recursive_scan_var,
+                    command=lambda: refresh_video_list()).pack(side="left")
 
-    ttk.Label(vol_frame, text="Background Ducking:").pack(side="left", padx=(0, 2))
-    duck_var = tk.DoubleVar(value=0.0)
-    duck_scale = ttk.Scale(vol_frame, from_=0.0, to=0.50, variable=duck_var, orient="horizontal", length=75)
-    duck_scale.pack(side="left")
-    duck_lbl = ttk.Label(vol_frame, text="0% (Disabled - full background preserved)")
-    duck_lbl.pack(side="left", padx=(2, 4))
-    duck_scale.config(command=lambda v: duck_lbl.config(text=f"{int(float(v)*100)}%" if float(v) > 0.01 else "0% (Disabled - full background preserved)"))
+    # Middle horizontal split: Detected Characters (left) & Known Voice Profiles (right)
+    middle_pane = ttk.PanedWindow(tab_dubbing, orient="horizontal")
+    middle_pane.pack(fill="x", padx=8, pady=2)
 
-    # 2. Rámec pre detegované postavy
-    mid_frame = ttk.LabelFrame(tab_dubbing, text=" 2. Detected Characters (Default Voices - M1..M5 / F1..F5) ", padding=4)
-    mid_frame.pack(fill="x", padx=10, pady=2)
+    mid_frame = ttk.LabelFrame(middle_pane, text=" 2. Detected Characters ", padding=3)
+    middle_pane.add(mid_frame, weight=3)
+
+    spk_table_wrap = ttk.Frame(mid_frame)
+    spk_table_wrap.pack(fill="both", expand=True)
 
     columns = ("speaker", "duration", "gender", "mode", "voice_ref")
-    spk_tree = ttk.Treeview(mid_frame, columns=columns, show="headings", height=3, selectmode="extended")
+    spk_tree = ttk.Treeview(spk_table_wrap, columns=columns, show="headings", height=4, selectmode="extended")
     
     spk_tree.heading("speaker", text="Character")
-    spk_tree.heading("duration", text="Speech Duration")
+    spk_tree.heading("duration", text="Duration")
     spk_tree.heading("gender", text="Gender")
     spk_tree.heading("mode", text="Mode")
-    spk_tree.heading("voice_ref", text="Assigned Voice / Sample")
+    spk_tree.heading("voice_ref", text="Assigned Voice")
 
-    spk_tree.column("speaker", width=95, anchor="center")
-    spk_tree.column("duration", width=85, anchor="center")
-    spk_tree.column("gender", width=95, anchor="center")
-    spk_tree.column("mode", width=140, anchor="w")
-    spk_tree.column("voice_ref", width=380, anchor="w")
+    spk_tree.column("speaker", width=85, anchor="center")
+    spk_tree.column("duration", width=65, anchor="center")
+    spk_tree.column("gender", width=78, anchor="center")
+    spk_tree.column("mode", width=95, anchor="w")
+    spk_tree.column("voice_ref", width=185, anchor="w")
     spk_tree.pack(side="left", fill="both", expand=True)
 
-    tree_scroll = ttk.Scrollbar(mid_frame, orient="vertical", command=spk_tree.yview)
+    tree_scroll = ttk.Scrollbar(spk_table_wrap, orient="vertical", command=spk_tree.yview)
     spk_tree.configure(yscrollcommand=tree_scroll.set)
     tree_scroll.pack(side="right", fill="y")
 
-    tbl_btn_frame = ttk.Frame(tab_dubbing)
-    tbl_btn_frame.pack(fill="x", padx=10, pady=2)
+    tbl_btn_frame = ttk.Frame(mid_frame)
+    tbl_btn_frame.pack(fill="x", pady=(2, 0))
+    tbl_btn_row1 = ttk.Frame(tbl_btn_frame)
+    tbl_btn_row1.pack(fill="x", pady=1)
+    tbl_btn_row2 = ttk.Frame(tbl_btn_frame)
+    tbl_btn_row2.pack(fill="x", pady=1)
 
     def refresh_speaker_table():
         if 'update_spk_voices_dropdown' in locals() or 'update_spk_voices_dropdown' in globals():
             update_spk_voices_dropdown()
+        if 'update_sub_speakers_dropdown' in locals() or 'update_sub_speakers_dropdown' in globals():
+            update_sub_speakers_dropdown()
         for row in spk_tree.get_children():
             spk_tree.delete(row)
         speakers = dub_state["data"].get("speakers", {})
@@ -510,8 +514,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             refresh_speaker_table()
             refresh_subtitle_table()
 
-    ttk.Label(tbl_btn_frame, text="Character Voice:").pack(side="left", padx=(2, 2))
-    spk_voice_combo = ttk.Combobox(tbl_btn_frame, width=34, state="readonly")
+    ttk.Label(tbl_btn_row1, text="Voice:").pack(side="left", padx=(0, 2))
+    spk_voice_combo = ttk.Combobox(tbl_btn_row1, width=26, state="readonly")
     spk_voice_combo.pack(side="left", padx=2)
     spk_voice_combo.bind("<Return>", lambda e: play_speaker_voice_preview())
 
@@ -532,6 +536,9 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         if not sel:
             return
         spk_id = spk_tree.item(sel[0])["values"][0]
+        if 'sub_speaker_combo' in locals() or 'sub_speaker_combo' in globals():
+            if spk_id in (sub_speaker_combo["values"] or ()):
+                sub_speaker_combo.set(spk_id)
         spk_data = dub_state["data"].get("speakers", {}).get(spk_id, {})
         cur_v = spk_data.get("assigned_voice") or spk_data.get("supertonic_voice")
         if cur_v:
@@ -722,37 +729,121 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         msg_txt = f"Successfully merged {', '.join(source_spks)} into {target_spk}!\n\nUpdated {reassigned_count} dialogue lines to {target_spk}."
         messagebox.showinfo("Characters Merged", msg_txt)
 
-    ttk.Button(tbl_btn_frame, text="▶ Test", width=7, command=play_speaker_voice_preview).pack(side="left", padx=2)
-    ttk.Button(tbl_btn_frame, text="✔ Assign", style="Accent.TButton", command=assign_selected_voice_to_speaker).pack(side="left", padx=2)
-    ttk.Separator(tbl_btn_frame, orient="vertical").pack(side="left", fill="y", padx=8, pady=2)
-    ttk.Button(tbl_btn_frame, text="▶ Play Original Clip (Video)", command=play_speaker_original_clip).pack(side="left", padx=3)
-    ttk.Button(tbl_btn_frame, text="🔗 Merge Characters (Ctrl/Shift)", command=merge_selected_speakers).pack(side="left", padx=3)
+    def reassign_selected_speakers_to_previous():
+        sel = spk_tree.selection()
+        if not sel:
+            messagebox.showinfo("Assign to Previous", "Please select one or more characters in the table first.")
+            return
 
-    # Compact Known Voice Profiles bar (Auto-Detect across videos)
-    prof_frame = ttk.LabelFrame(tab_dubbing, padding=4)
-    prof_frame.pack(fill="x", padx=10, pady=2)
+        spk_ids = [spk_tree.item(item_id)["values"][0] for item_id in sel]
+        speakers = dub_state["data"].setdefault("speakers", {})
+        subtitles = dub_state["data"].get("subtitles", [])
+        selected_set = set(spk_ids)
+        line_count = sum(1 for s in subtitles if s.get("speaker") in selected_set)
+        remaining_exists = any(s.get("speaker") not in selected_set for s in subtitles)
 
-    prof_left = ttk.Frame(prof_frame)
-    prof_left.pack(side="left", fill="both", expand=True)
+        if not remaining_exists:
+            messagebox.showwarning(
+                "Assign to Previous",
+                "Cannot reassign all characters. At least one other character must remain to receive the lines."
+            )
+            return
 
-    prof_tree = ttk.Treeview(prof_left, columns=("active", "name", "voice"), show="headings", height=3, selectmode="extended")
+        confirm = messagebox.askyesno(
+            "Confirm Reassign to Previous",
+            f"Reassign all {line_count} line(s) from {', '.join(spk_ids)} to the preceding character/voice?\n\n"
+            "Lines at the very start of the timeline fall back to the nearest following character.\n"
+            "The selected character(s) will be removed from the character list."
+        )
+        if not confirm:
+            return
+
+        try:
+            reassigned, fallback_next, target_counts = absorb_speakers_into_previous(
+                subtitles, speakers, spk_ids
+            )
+        except ValueError as exc:
+            messagebox.showwarning("Assign to Previous", str(exc))
+            return
+
+        dub_state["data"]["steps_completed"]["final_export"] = False
+        save_project(dub_state["data"], dub_state["proj_file"])
+        refresh_speaker_table()
+        refresh_subtitle_table()
+
+        breakdown = ", ".join(f"{name}: {count}" for name, count in sorted(target_counts.items())) or "none"
+        tail_note = f" ({fallback_next} leading line(s) assigned to next character)" if fallback_next else ""
+        log(f"[Characters] Reassigned {reassigned} line(s) from {', '.join(spk_ids)} to previous voice(s){tail_note} [{breakdown}].")
+        messagebox.showinfo(
+            "Reassigned to Previous",
+            f"Reassigned {reassigned} line(s) from {', '.join(spk_ids)}.{tail_note}\n\nTargets: {breakdown}"
+        )
+
+    def rename_selected_speaker():
+        sel = spk_tree.selection()
+        if len(sel) != 1:
+            messagebox.showinfo("Rename Character", "Please select exactly one character to rename.")
+            return
+        old_name = str(spk_tree.item(sel[0])["values"][0])
+        new_name = simpledialog.askstring(
+            "Rename Character",
+            f"Enter new name for '{old_name}':",
+            initialvalue=old_name,
+            parent=root,
+        )
+        if new_name is None or new_name.strip() == old_name:
+            return
+        try:
+            updated = rename_speaker(
+                dub_state["data"].get("subtitles", []),
+                dub_state["data"].setdefault("speakers", {}),
+                old_name,
+                new_name,
+            )
+        except ValueError as exc:
+            messagebox.showwarning("Rename Character", str(exc))
+            return
+
+        cleaned = new_name.strip()
+        save_project(dub_state["data"], dub_state["proj_file"])
+        refresh_speaker_table()
+        refresh_subtitle_table()
+        if cleaned in (sub_speaker_combo["values"] or ()):
+            sub_speaker_combo.set(cleaned)
+        log(f"[Characters] Renamed '{old_name}' -> '{cleaned}' ({updated} dialogue line(s) updated).")
+
+    ttk.Button(tbl_btn_row1, text="▶ Test", width=6, command=play_speaker_voice_preview).pack(side="left", padx=2)
+    ttk.Button(tbl_btn_row1, text="✔ Assign", style="Accent.TButton", command=assign_selected_voice_to_speaker).pack(side="left", padx=2)
+    ttk.Button(tbl_btn_row1, text="▶ Orig.", width=6, command=play_speaker_original_clip).pack(side="left", padx=2)
+    ttk.Button(tbl_btn_row2, text="🔗 Merge", command=merge_selected_speakers).pack(side="left", padx=2)
+    ttk.Button(tbl_btn_row2, text="↩ Assign to Prev", command=reassign_selected_speakers_to_previous).pack(side="left", padx=2)
+    ttk.Button(tbl_btn_row2, text="✏️ Rename", command=rename_selected_speaker).pack(side="left", padx=2)
+
+    # Compact Known Voice Profiles panel (right side of middle_pane)
+    prof_frame = ttk.LabelFrame(middle_pane, padding=3)
+    middle_pane.add(prof_frame, weight=2)
+
+    prof_table_wrap = ttk.Frame(prof_frame)
+    prof_table_wrap.pack(fill="both", expand=True)
+
+    prof_tree = ttk.Treeview(prof_table_wrap, columns=("active", "name", "voice"), show="headings", height=4, selectmode="extended")
     prof_tree.heading("active", text="On")
     prof_tree.heading("name", text="Profile Name")
     prof_tree.heading("voice", text="Assigned Voice")
-    prof_tree.column("active", width=40, anchor="center", stretch=False)
-    prof_tree.column("name", width=220, anchor="w")
-    prof_tree.column("voice", width=260, anchor="w")
+    prof_tree.column("active", width=36, anchor="center", stretch=False)
+    prof_tree.column("name", width=140, anchor="w")
+    prof_tree.column("voice", width=170, anchor="w")
     prof_tree.pack(side="left", fill="both", expand=True)
 
-    prof_scroll = ttk.Scrollbar(prof_left, orient="vertical", command=prof_tree.yview)
+    prof_scroll = ttk.Scrollbar(prof_table_wrap, orient="vertical", command=prof_tree.yview)
     prof_tree.configure(yscrollcommand=prof_scroll.set)
     prof_scroll.pack(side="right", fill="y")
 
     def on_profile_selection(event=None):
         selected = prof_tree.selection()
         enabled = sum(prof_tree.set(name, "active") == "✓" for name in selected)
-        scope = f"{enabled} of {len(selected)} selected profiles enabled" if selected else "All enabled profiles"
-        prof_frame.configure(text=f" Known Voice Profiles  |  Match first: {scope}  |  Ctrl / Shift to select ")
+        scope = f"{enabled}/{len(selected)} selected" if selected else "All enabled"
+        prof_frame.configure(text=f" Known Profiles ({scope}) ")
 
     prof_tree.bind("<<TreeviewSelect>>", on_profile_selection)
 
@@ -912,36 +1003,64 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         threading.Thread(target=worker, daemon=True).start()
 
     prof_ctrl = ttk.Frame(prof_frame)
-    prof_ctrl.pack(side="right", fill="y", padx=(6, 2))
+    prof_ctrl.pack(fill="x", pady=(2, 0))
 
     prof_r1 = ttk.Frame(prof_ctrl)
     prof_r1.pack(fill="x", pady=1)
-    ttk.Label(prof_r1, text="Match:").pack(side="left", padx=(0, 3))
+    ttk.Label(prof_r1, text="Match:").pack(side="left", padx=(0, 2))
     prof_sens_var = tk.StringVar(value="Balanced (0.50)")
-    prof_sens_combo = ttk.Combobox(prof_r1, textvariable=prof_sens_var, values=["Strict (0.58)", "Balanced (0.50)", "Loose (0.42)"], width=15, state="readonly")
+    prof_sens_combo = ttk.Combobox(prof_r1, textvariable=prof_sens_var, values=["Strict (0.58)", "Balanced (0.50)", "Loose (0.42)"], width=13, state="readonly")
     prof_sens_combo.pack(side="left", padx=2)
-    apply_profiles_btn = ttk.Button(prof_r1, text="🔄 Apply Profiles Now", style="Accent.TButton",
+    apply_profiles_btn = ttk.Button(prof_r1, text="🔄 Apply", style="Accent.TButton",
                                     command=reapply_profiles_to_current_project)
-    apply_profiles_btn.pack(side="left", padx=3)
+    apply_profiles_btn.pack(side="left", padx=2)
+    ttk.Button(prof_r1, text="On/Off", command=lambda: toggle_selected_profile(None)).pack(side="left", padx=2)
 
     prof_r2 = ttk.Frame(prof_ctrl)
     prof_r2.pack(fill="x", pady=1)
-    ttk.Button(prof_r2, text="Toggle On/Off", command=lambda: toggle_selected_profile(None)).pack(side="left", padx=2)
-    ttk.Button(prof_r2, text="Clear Selection", command=lambda: prof_tree.selection_remove(prof_tree.selection())).pack(side="left", padx=2)
+    ttk.Button(prof_r2, text="Clear", command=lambda: prof_tree.selection_remove(prof_tree.selection())).pack(side="left", padx=2)
     ttk.Button(prof_r2, text="🗑 Delete", command=delete_selected_profile).pack(side="left", padx=2)
     ttk.Button(prof_r2, text="📁 Folder", command=lambda: os.startfile(SPEAKER_PROFILES_DIR) if os.name == 'nt' else subprocess.run(['xdg-open', SPEAKER_PROFILES_DIR])).pack(side="left", padx=2)
 
     refresh_profiles_table()
 
-    # 3. Nový rámec: Zoznam replík / titulkov a priradenie hlasov (Tab 1)
-    sub_frame = ttk.LabelFrame(tab_dubbing, text=" 3. Subtitles & Voice Assignment (Ctrl/Shift selection, sortable columns) ", padding=6)
-    sub_frame.pack(fill="both", expand=True, padx=10, pady=3)
+    # 4. Pack bottom execution bar BEFORE the expanding subtitle table so it is never clipped
+    dub_ctrl_frame = ttk.LabelFrame(tab_dubbing, text=" 4. Dubbing Execution ", padding=4)
+    dub_ctrl_frame.pack(side="bottom", fill="x", padx=8, pady=(2, 4))
+
+    btn_row = ttk.Frame(dub_ctrl_frame)
+    btn_row.pack(fill="x", pady=1)
+
+    analyze_btn = ttk.Button(btn_row, text="▶ 1. Analyze & Diarize", style="Accent.TButton")
+    analyze_btn.pack(side="left", padx=3)
+
+    export_work_btn = ttk.Button(btn_row, text="Export Translation")
+    export_work_btn.pack(side="left", padx=3)
+
+    import_work_btn = ttk.Button(btn_row, text="Import Translation")
+    import_work_btn.pack(side="left", padx=3)
+
+    dub_btn = ttk.Button(btn_row, text="🚀 2. Generate Dub & Export Video", style="Accent.TButton")
+    dub_btn.pack(side="left", padx=3)
+
+    batch_dub_btn = ttk.Button(btn_row, text="🚀 Batch Dubbing (Folder)", style="Accent.TButton")
+    batch_dub_btn.pack(side="left", padx=3)
+
+    reset_proj_btn = ttk.Button(btn_row, text="🗑️ Clear Cache")
+    reset_proj_btn.pack(side="left", padx=3)
+
+    cancel_btn = ttk.Button(btn_row, text="⏹ Cancel", state="disabled")
+    cancel_btn.pack(side="right", padx=3)
+
+    # 3. Subtitles & Voice Assignment table (fills remaining space)
+    sub_frame = ttk.LabelFrame(tab_dubbing, text=" 3. Subtitles & Voice Assignment (Ctrl/Shift selection, sortable columns) ", padding=4)
+    sub_frame.pack(fill="both", expand=True, padx=8, pady=2)
 
     sub_toolbar = ttk.Frame(sub_frame)
     sub_toolbar.pack(fill="x", pady=(0, 4))
 
-    ttk.Label(sub_toolbar, text="Line Voice:").pack(side="left", padx=(2, 2))
-    sub_voice_combo = ttk.Combobox(sub_toolbar, width=34, state="readonly")
+    ttk.Label(sub_toolbar, text="Voice:").pack(side="left", padx=(2, 2))
+    sub_voice_combo = ttk.Combobox(sub_toolbar, width=22, state="readonly")
     sub_voice_combo.pack(side="left", padx=2)
     sub_voice_combo.bind("<Return>", lambda e: play_sub_voice_preview())
 
@@ -1064,10 +1183,57 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
             return
         preview_voice(chosen)
 
-    ttk.Button(sub_toolbar, text="▶ Test", width=7, command=play_sub_voice_preview).pack(side="left", padx=2)
-    ttk.Button(sub_toolbar, text="✓ Apply to Selected", style="Accent.TButton", command=assign_voice_to_selected_subtitles).pack(side="left", padx=3)
-    ttk.Button(sub_toolbar, text="🎭 Create Profile from Selected", command=create_profile_from_selected_subtitles).pack(side="left", padx=3)
-    ttk.Button(sub_toolbar, text="↺ Reset to Character", command=reset_selected_subtitles_voice).pack(side="left", padx=3)
+    ttk.Button(sub_toolbar, text="▶ Test", width=6, command=play_sub_voice_preview).pack(side="left", padx=2)
+    ttk.Button(sub_toolbar, text="✓ Apply Voice", style="Accent.TButton", command=assign_voice_to_selected_subtitles).pack(side="left", padx=2)
+
+    ttk.Separator(sub_toolbar, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
+    ttk.Label(sub_toolbar, text="Char:").pack(side="left", padx=(0, 2))
+    sub_speaker_combo = ttk.Combobox(sub_toolbar, width=15, state="readonly")
+    sub_speaker_combo.pack(side="left", padx=2)
+
+    def update_sub_speakers_dropdown():
+        names = sorted(dub_state["data"].get("speakers", {}).keys())
+        cur = sub_speaker_combo.get()
+        sub_speaker_combo["values"] = names
+        if cur in names:
+            sub_speaker_combo.set(cur)
+        elif names:
+            sub_speaker_combo.set(names[0])
+        else:
+            sub_speaker_combo.set("")
+
+    def assign_selected_subtitles_to_character():
+        sel = sub_tree.selection()
+        if not sel:
+            messagebox.showinfo("Selection", "Select at least one subtitle line (Ctrl/Shift selection supported).")
+            return
+        target_spk = sub_speaker_combo.get().strip()
+        if not target_spk:
+            messagebox.showinfo("Character", "Please select a character from the dropdown list.")
+            return
+        row_ids = [str(sub_tree.set(item_id, "id")) for item_id in sel]
+        try:
+            moved = assign_subtitles_to_speaker(
+                dub_state["data"].get("subtitles", []),
+                dub_state["data"].get("speakers", {}),
+                row_ids,
+                target_spk,
+            )
+        except ValueError as exc:
+            messagebox.showwarning("Assign Character", str(exc))
+            return
+
+        dub_state["data"]["steps_completed"]["final_export"] = False
+        save_project(dub_state["data"], dub_state["proj_file"])
+        refresh_speaker_table()
+        refresh_subtitle_table()
+        log(f"[Subtitles] Assigned {moved} line(s) to character '{target_spk}'.")
+
+    ttk.Button(sub_toolbar, text="✓ Set Char", style="Accent.TButton", command=assign_selected_subtitles_to_character).pack(side="left", padx=2)
+    ttk.Separator(sub_toolbar, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
+
+    ttk.Button(sub_toolbar, text="🎭 Profile", command=create_profile_from_selected_subtitles).pack(side="left", padx=2)
+    ttk.Button(sub_toolbar, text="↺ Reset", command=reset_selected_subtitles_voice).pack(side="left", padx=2)
     def toggle_redub():
         if dub_btn.instate(["disabled"]):
             return
@@ -1085,7 +1251,8 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
         action = "Queued for the next dub" if pending else "Removed from the redub queue"
         log(f"[Redub] {action}: {len(lines)} row(s).")
 
-    ttk.Button(sub_toolbar, text="Toggle Redub", command=toggle_redub).pack(side="left", padx=3)
+    ttk.Button(sub_toolbar, text="Toggle Redub", command=toggle_redub).pack(side="left", padx=2)
+    update_sub_speakers_dropdown()
 
     sub_columns = ("id", "redub", "time", "speaker", "voice", "text")
     sub_tree = ttk.Treeview(sub_frame, columns=sub_columns, show="headings", height=5, selectmode="extended")
@@ -1157,34 +1324,6 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
     engine_combo.bind("<<ComboboxSelected>>", on_default_engine_change)
     clone_combo.bind("<<ComboboxSelected>>", lambda e: [refresh_speaker_table(), refresh_subtitle_table()])
     lang_combo.bind("<<ComboboxSelected>>", lambda e: [update_engine_options(), update_tab1_voices_dropdown(), update_spk_voices_dropdown(), refresh_speaker_table(), refresh_subtitle_table()])
-
-    # 4. Rámec ovládania spustenia dabingu
-    dub_ctrl_frame = ttk.LabelFrame(tab_dubbing, text=" 4. Dubbing Execution ", padding=5)
-    dub_ctrl_frame.pack(fill="x", padx=10, pady=3)
-
-    btn_row = ttk.Frame(dub_ctrl_frame)
-    btn_row.pack(fill="x", pady=2)
-
-    analyze_btn = ttk.Button(btn_row, text="▶ 1. Analyze & Diarize", style="Accent.TButton")
-    analyze_btn.pack(side="left", padx=5)
-
-    export_work_btn = ttk.Button(btn_row, text="Export Translation (Mode B)")
-    export_work_btn.pack(side="left", padx=5)
-
-    import_work_btn = ttk.Button(btn_row, text="Import Translation (Mode B)")
-    import_work_btn.pack(side="left", padx=5)
-
-    dub_btn = ttk.Button(btn_row, text="🚀 2. Generate Dub & Export Video", style="Accent.TButton")
-    dub_btn.pack(side="left", padx=5)
-
-    batch_dub_btn = ttk.Button(btn_row, text="🚀 Batch Dubbing (Folder)", style="Accent.TButton")
-    batch_dub_btn.pack(side="left", padx=5)
-
-    reset_proj_btn = ttk.Button(btn_row, text="🗑️ Clear Project Cache")
-    reset_proj_btn.pack(side="left", padx=5)
-
-    cancel_btn = ttk.Button(btn_row, text="⏹ Cancel", state="disabled")
-    cancel_btn.pack(side="right", padx=5)
 
     def init_project_state(video_path):
         folders, proj_file = create_project_structure(video_path)
@@ -1689,7 +1828,7 @@ def create_tab1_video_dubbing(parent_notebook, root, log_cb=print, prog_var=None
 
             d_vol = float(dlg_vol_var.get())
             b_vol = float(bg_vol_var.get())
-            duck_val = float(duck_var.get())
+            duck_val = 0.0
 
             run_job("mix", log, original=orig_audio, background=bgm_audio,
                     vocals=dub_state["data"].get("vocals_audio"), output=mixed_master_wav,

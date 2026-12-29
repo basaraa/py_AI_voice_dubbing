@@ -849,6 +849,152 @@ def get_effective_voice_for_sub(sub, speakers_dict=None):
             return f"⚡ Supertonic [{spk_data['supertonic_voice']}]"
     return "⚡ Supertonic [M1]"
 
+
+def _rebuild_speaker_segments(subtitles, speakers):
+    """Rebuild segments lists and total_duration on remaining speakers without losing metadata."""
+    for spk_info in speakers.values():
+        spk_info["segments"] = []
+        spk_info["total_duration"] = 0.0
+
+    for sub in subtitles:
+        spk_id = sub.get("speaker")
+        if spk_id in speakers:
+            speakers[spk_id]["segments"].append(sub)
+            speakers[spk_id]["total_duration"] += max(0.0, float(sub.get("end", 0.0)) - float(sub.get("start", 0.0)))
+
+
+def _resolve_speaker_default_voice(spk_info):
+    """Return the canonical voice label stored for a speaker entry."""
+    if spk_info.get("assigned_voice"):
+        return spk_info["assigned_voice"]
+    if spk_info.get("custom_voice_path"):
+        return f"🧬 [Klon] {os.path.basename(spk_info['custom_voice_path'])}"
+    if spk_info.get("supertonic_voice"):
+        return f"⚡ Supertonic [{spk_info['supertonic_voice']}]"
+    return "⚡ Supertonic [M1]"
+
+
+def absorb_speakers_into_previous(subtitles, speakers, selected_speakers):
+    """
+    Reassigns every subtitle line belonging to selected_speakers to the nearest preceding
+    non-selected speaker/voice in chronological order (falling back to the nearest following
+    non-selected speaker for leading lines at the start of the timeline).
+
+    Updates subtitles and speakers in-place and returns (reassigned_count, fallback_next_count, target_counts).
+    """
+    selected = set(selected_speakers or ())
+    if not selected:
+        raise ValueError("No character selected.")
+
+    order = sorted(
+        range(len(subtitles)),
+        key=lambda i: (float(subtitles[i].get("start", 0.0)), int(subtitles[i].get("id", i))),
+    )
+    first_other = next((subtitles[i] for i in order if subtitles[i].get("speaker") not in selected), None)
+    if first_other is None:
+        raise ValueError("At least one other character must remain to receive the lines.")
+
+    reassigned = 0
+    fallback_next = 0
+    target_counts = {}
+    last_donor = None
+
+    for idx in order:
+        sub = subtitles[idx]
+        if sub.get("speaker") not in selected:
+            last_donor = sub
+            continue
+
+        donor = last_donor if last_donor is not None else first_other
+        if last_donor is None:
+            fallback_next += 1
+
+        target_spk = donor["speaker"]
+        target_voice = donor.get("assigned_voice") or get_effective_voice_for_sub(donor, speakers)
+        sub["speaker"] = target_spk
+        sub["assigned_voice"] = target_voice
+        sub["speaker_uncertain"] = False
+        if donor.get("voice_override"):
+            sub["voice_override"] = True
+        else:
+            sub.pop("voice_override", None)
+        if "detected_identity" in donor:
+            sub["detected_identity"] = donor["detected_identity"]
+
+        reassigned += 1
+        target_counts[target_spk] = target_counts.get(target_spk, 0) + 1
+
+    for spk_id in list(selected):
+        speakers.pop(spk_id, None)
+
+    _rebuild_speaker_segments(subtitles, speakers)
+    return reassigned, fallback_next, target_counts
+
+
+def assign_subtitles_to_speaker(subtitles, speakers, subtitle_ids, target_speaker):
+    """
+    Assigns the specified subtitle lines to an existing speaker, syncing their voice label,
+    clearing stale per-line voice overrides and uncertainty flags, and rebuilding speaker stats.
+    """
+    if target_speaker not in speakers:
+        raise ValueError(f"Character '{target_speaker}' does not exist.")
+    id_set = {str(sid) for sid in (subtitle_ids or ())}
+    if not id_set:
+        raise ValueError("No subtitle lines selected.")
+
+    target_voice = _resolve_speaker_default_voice(speakers[target_speaker])
+    target_identity = next(
+        (s.get("detected_identity") for s in subtitles
+         if s.get("speaker") == target_speaker and s.get("detected_identity") is not None),
+        None,
+    )
+
+    moved = 0
+    for sub in subtitles:
+        if str(sub.get("id")) not in id_set:
+            continue
+        sub["speaker"] = target_speaker
+        sub["assigned_voice"] = target_voice
+        sub["speaker_uncertain"] = False
+        sub.pop("voice_override", None)
+        if target_identity is not None:
+            sub["detected_identity"] = target_identity
+        else:
+            sub.pop("detected_identity", None)
+        moved += 1
+
+    _rebuild_speaker_segments(subtitles, speakers)
+    return moved
+
+
+def rename_speaker(subtitles, speakers, old_name, new_name):
+    """
+    Safely renames a speaker key in speakers and updates all referencing subtitle lines
+    while preserving all voice/profile/preview metadata and live segment references.
+    """
+    if old_name not in speakers:
+        raise ValueError(f"Character '{old_name}' does not exist.")
+    cleaned = (new_name or "").strip()
+    if not cleaned:
+        raise ValueError("Character name cannot be empty.")
+    invalid_chars = set('/\\:*?"<>|[]')
+    if any(ch in invalid_chars for ch in cleaned) or ".." in cleaned or cleaned.startswith("?"):
+        raise ValueError("Character name contains invalid characters (avoid / \\ : * ? \" < > | [ ] and ..).")
+    if cleaned == old_name:
+        return 0
+    if any(k != old_name and k.casefold() == cleaned.casefold() for k in speakers):
+        raise ValueError(f"A character named '{cleaned}' already exists. Use 'Merge' to combine them.")
+
+    speakers[cleaned] = speakers.pop(old_name)
+    updated = 0
+    for sub in subtitles:
+        if sub.get("speaker") == old_name:
+            sub["speaker"] = cleaned
+            updated += 1
+
+    _rebuild_speaker_segments(subtitles, speakers)
+    return updated
+
 def merge_continuous_subtitles(subtitles, max_gap=0.40, speakers=None):
     """
     Merges continuous subtitle lines if they share the exact same voice

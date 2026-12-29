@@ -20,8 +20,8 @@ from modules.gui.tab2_narration_host import create_tab2_narration_host
 def create_app():
     root = tk.Tk()
     root.title("Local AI Video Dubbing & Localization Studio")
-    root.geometry("1440x960")
-    root.minsize(960, 680)
+    root.geometry("1440x860")
+    root.minsize(1024, 640)
 
     # Dark / Accent Styles
     style = ttk.Style()
@@ -33,12 +33,16 @@ def create_app():
     style.configure("TButton", padding=3)
     style.configure("Accent.TButton", font=('Segoe UI', 9, 'bold'))
 
-    # Notebook Container
-    notebook = ttk.Notebook(root)
-    notebook.pack(fill="both", expand=True, padx=8, pady=(3, 2))
+    # Main horizontal split: Tabs on the left, System Status & Log on the right
+    main_pane = ttk.PanedWindow(root, orient="horizontal")
+    main_pane.pack(fill="both", expand=True, padx=6, pady=4)
 
-    # Shared Status & Log footer
-    status_log = create_status_log_panel(root, notebook)
+    # Notebook Container
+    notebook = ttk.Notebook(main_pane)
+    main_pane.add(notebook, weight=4)
+
+    # Shared Status & Log sidebar (right pane)
+    status_log = create_status_log_panel(main_pane, notebook)
     log_fn = status_log["log"]
     prog_var = status_log["prog_var"]
     status_lbl = status_log["status_lbl"]
